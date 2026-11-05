@@ -2365,3 +2365,10 @@ Readable vendor thermal/performance configurations are archived with source path
 
 - Measurement condition from now on: the build under test packaged as `com.ludashi.benchmark` (local test builds only; never distributed), V2405A in balanced mode, game mode not set for it. Everything else as the 2026-11-04 acceptance: BotW 1.9.0 + DLC, ASTC sidecar, handheld, stock DRS, 60 fps target, HOLD off, audio on, owned Plateau seed, fixed view, 60 s warmup + 120 s x2, mean >= 55 fps; A/B OFF/ON/ON/OFF with the 1 fps gate; same correctness gate.
 - Start: 42.95 fps (crashfix code a91e8e91, one window). First step: a 16 min sustained run to see whether full clocks hold.
+
+### Sustained 17 min under the benchmark package ID, 2026-11-05
+
+- ludashi-debug 284120dc (a91e8e91 code), balanced mode, acceptance env, 60 s warmup + 8 consecutive 120 s windows, clocks/thermal in one long trace (`run_sustained_ludashi.py`).
+- fps by window: 42.28, 29.92, 28.46, 27.06, 26.85, 26.71, 25.98, 26.16 (1% low 23.5 then 13-14.5; > 50 ms 2 then 106-161 a window). GPU busy 18.0 -> 28.3 -> 29.3-30.2 ms; replay 11.6 -> 16-17 -> 20-22 ms. Racing reads 0, no RED in any window.
+- GPU busy clock 1,429 -> 814 -> ~555 MHz from W2 on; skin (tz_shell) 45.4 C at W1's end, then held at 44.7-44.9 C. CPU clocks read 2.4 / 3.3 / 3.626 GHz throughout (sysfs and trace alike) and no limit events, yet the replay slowed 1.8x: the CPU-side throttle (or memory clock) is not visible from the app.
+- Reading: a skin-temperature power budget; the whitelist only buys the first ~3 minutes. Steady state ~26-27 fps, frame ~37.5 ms with ~8 ms of GPU idle. 55 fps is out of reach; per the user, stable 30 fps becomes the target once overlap work is done. Evidence: BENCH/astc-phone-validation/session-20261105-sustained.
