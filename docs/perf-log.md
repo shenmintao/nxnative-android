@@ -2372,3 +2372,9 @@ Readable vendor thermal/performance configurations are archived with source path
 - fps by window: 42.28, 29.92, 28.46, 27.06, 26.85, 26.71, 25.98, 26.16 (1% low 23.5 then 13-14.5; > 50 ms 2 then 106-161 a window). GPU busy 18.0 -> 28.3 -> 29.3-30.2 ms; replay 11.6 -> 16-17 -> 20-22 ms. Racing reads 0, no RED in any window.
 - GPU busy clock 1,429 -> 814 -> ~555 MHz from W2 on; skin (tz_shell) 45.4 C at W1's end, then held at 44.7-44.9 C. CPU clocks read 2.4 / 3.3 / 3.626 GHz throughout (sysfs and trace alike) and no limit events, yet the replay slowed 1.8x: the CPU-side throttle (or memory clock) is not visible from the app.
 - Reading: a skin-temperature power budget; the whitelist only buys the first ~3 minutes. Steady state ~26-27 fps, frame ~37.5 ms with ~8 ms of GPU idle. 55 fps is out of reach; per the user, stable 30 fps becomes the target once overlap work is done. Evidence: BENCH/astc-phone-validation/session-20261105-sustained.
+
+### Dimensity acceptance: stable 30 fps (user-confirmed), 2026-11-05
+
+- Target (55 fps is out of reach sustained): the build under test packaged as `com.ludashi.benchmark` (local only), balanced mode, `DM_FPS_TARGET=30` (the game's native rate), otherwise the acceptance env; owned Plateau seed, fixed view, 60 s warmup + 8 consecutive 120 s windows (~17 min). Pass: every window mean >= 29.5 fps, intervals > 50 ms <= 1 % of the window's frames, 1% low >= 20 fps; correctness gate unchanged (world renders, no GPU fault, no new RED).
+- A/B for changes: each run plays 6 min to thermal steady state, then one 120 s window; OFF/ON/ON/OFF, uncapped (60 target); valid if >= +1 fps and both ON above both OFF (steady-state spread ~+-0.5 fps, 2026-11-05 W4-W8).
+- Means: more CPU/GPU overlap first (the user's choice), CPU savings second (power budget).
