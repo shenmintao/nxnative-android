@@ -2360,3 +2360,8 @@ Readable vendor thermal/performance configurations are archived with source path
 - 42.95 fps, 1% low 23.82, p99 41.5 ms, max 58.1 ms, 1 interval > 50 ms; GPU busy 17.69 ms, replay 11.10 ms. Racing reads 0, only the approved RED, world rendered.
 - Clocks: every core at its maximum for the whole window (A720 2.4, X4 3.3, X925 3.626 GHz; mean = max) and no frequency-limit events; GPU 1,430 MHz for 90 % of the window. Skin 41.0 -> 44.1 C over the 3 min run (sustained behaviour not measured).
 - Against org.nxnative in balanced mode (26-27.6 fps): +58 %; against the performance mode (34.32): +25 %. The balanced-mode gap to the tablet is the vendor's per-package clock policy. Even at full clocks the frame (23.3 ms) is GPU 17.7 + replay 11.1 ms in series: overlap is the remaining lever for 55 fps. Evidence: BENCH/astc-phone-validation/session-20261105-ludashi.
+
+### Dimensity acceptance update (user-approved), 2026-11-05
+
+- Measurement condition from now on: the build under test packaged as `com.ludashi.benchmark` (local test builds only; never distributed), V2405A in balanced mode, game mode not set for it. Everything else as the 2026-11-04 acceptance: BotW 1.9.0 + DLC, ASTC sidecar, handheld, stock DRS, 60 fps target, HOLD off, audio on, owned Plateau seed, fixed view, 60 s warmup + 120 s x2, mean >= 55 fps; A/B OFF/ON/ON/OFF with the 1 fps gate; same correctness gate.
+- Start: 42.95 fps (crashfix code a91e8e91, one window). First step: a 16 min sustained run to see whether full clocks hold.
