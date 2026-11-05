@@ -2345,3 +2345,10 @@ Readable vendor thermal/performance configurations are archived with source path
 - Not reported as thermal: Thermal Status 0, no cooling-device updates; zones tz_game_shell 37.6 C, tz_shell 37.9 C; CPU sensor 64.6 C; USB powered, 94 %. ADPF session accepted (render thread + 4, target 16.7 ms, CPU headroom unsupported), load increases signalled; clocks stay at the ceilings regardless.
 - GPU (driver-reported power/gpu_frequency): at most 806 MHz, mostly 572-702 MHz, 14 % at 26 MHz; yesterday's counters implied 1.0-1.3 GHz busy, so the reported domain may be half the shader clock (unresolved).
 - Reading: the replay's ~17 ms at ~2.1 GHz would be ~11 ms at 3.3 GHz; the CPU gap to the tablet is these ceilings, not the cores. They come from the vendor's policy in balanced mode (not adjustable under the rules). Evidence: BENCH/astc-phone-validation/session-20261105-cpudiag (+ -try1-crash).
+
+### Vendor performance mode, one reference run (user-set; not acceptance), 2026-11-05
+
+- The user enabled the vivo performance mode by hand. crashfix-debug b4ad2a6b, acceptance env otherwise, 60 s warmup + 120 s window, clocks polled at 100 ms plus gpu_frequency / cpu_frequency_limits events (`run_perfmode_ref.py`).
+- 34.32 fps, 1% low 15.49, 36 intervals > 50 ms, 0 > 100 ms; GPU busy 22.37 ms, replay 13.59 ms. Balanced runs of the same code today: 26.00-27.52 fps, 1% low ~11.3, 300-350 > 50 ms, GPU busy ~29.3 ms, replay ~15.1 ms.
+- GPU (reported): 806 MHz for 84 % of the window (busy mean 799), brief 1,430 MHz (2.3 %), idle 11 %; balanced: busy mean ~606 MHz, mostly 572-702, 806 only 8 %. CPU ceilings unchanged by the mode: limit events X4 2.2-2.4 GHz, X925 2.0-2.3 GHz, A720 1.9 GHz (idle in this mode the X925 read 2.9 GHz, so the in-game ceilings are a game-scene policy). Skin 40.2 C at the end.
+- Reading: the mode's +27 % is the GPU clock (GPU time -23 %, clock +32 %). The 33.73 fps balanced outlier (TD-OFF1, GPU busy 22.5 ms) matches this state. Even here the GPU sits well under the 1,430 MHz it can reach and the CPU at 2.3-2.4 of 3.3-3.6 GHz. Evidence: BENCH/astc-phone-validation/session-20261105-perfmode.
