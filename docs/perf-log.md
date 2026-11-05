@@ -2331,3 +2331,17 @@ Readable vendor thermal/performance configurations are archived with source path
 
 - Three experiments in a row below the gate since the early first part (+4.92): pool sync worker (-1.28), tail draws 512 (invalid), cheaper copy-back/protection (incomplete, < 0.5 ms by counters). V2405A: 26-27 fps typical, one 33.7 fps run with identical code (GPU busy 22.5 vs ~29 ms), against the 55 fps target.
 - Remaining: stop write-protecting blocks dirtied every frame (copy them every sync; ~2 days, shared with packaged-texture tracking), GPU front-end cost per pass/draw (Mali job overhead; no cheap lever found), or a trade-off (target, resolution cap, quality).
+
+### Crash at world entry: dirty-page protection vs pool removal (fixed), 2026-11-05
+
+- The first CPU-diagnostic launch (dirtystats-debug ed8d81f7) died at world entry: SIGSEGV in game code (main+0x26fb8) writing a readable page, one launch in ~25 over two days.
+- Cause: `nvn_dirty_protect` looked up its range and then made pages BUSY/read-only without the slot mutex, while `nvnMemoryPoolFinalize` (a game thread, outside the replay lock) unprotects the range and marks it dead under that mutex. In between, pages stayed read-only with no live range: the game's next write there (memory reused, or a new pool resetting the states) faulted unhandled.
+- Fix a91e8e91, ported from seedds/nxnative a41b805: protection holds the slot mutex; a BUSY page is waited out and retried (their MacNativeGames a166602). Host test hooks the first page CAS after the lookup and runs the removal on another thread; the old code leaves 3 read-only pages with the range dead, the new one none.
+
+### CPU clocks in the fixed view (diagnostic), 2026-11-05
+
+- crashfix-debug b4ad2a6b (a91e8e91), acceptance env, 27.52 fps; 30 s trace with cpu_frequency(_limits), gpu_frequency and thermal events, a per-second sampler, `dumpsys performance_hint`.
+- Clusters never exceed 2.1 GHz (A720, limit event 2.1 of 2.4), 2.4 GHz (X4, of 3.3) and 2.3 GHz (X925, of 3.63); busy-time averages 1.2 / 2.09 / 1.80 GHz, 52 % / 40 % of the big cores' busy time at those ceilings. The render thread ran on cpu4-6 at 2.15 GHz and cpu7 at 2.0 GHz, allowed 0-7 (the cpu7 pin is overridden; only a 'HWC release' thread kept mask 7).
+- Not reported as thermal: Thermal Status 0, no cooling-device updates; zones tz_game_shell 37.6 C, tz_shell 37.9 C; CPU sensor 64.6 C; USB powered, 94 %. ADPF session accepted (render thread + 4, target 16.7 ms, CPU headroom unsupported), load increases signalled; clocks stay at the ceilings regardless.
+- GPU (driver-reported power/gpu_frequency): at most 806 MHz, mostly 572-702 MHz, 14 % at 26 MHz; yesterday's counters implied 1.0-1.3 GHz busy, so the reported domain may be half the shader clock (unresolved).
+- Reading: the replay's ~17 ms at ~2.1 GHz would be ~11 ms at 3.3 GHz; the CPU gap to the tablet is these ceilings, not the cores. They come from the vendor's policy in balanced mode (not adjustable under the rules). Evidence: BENCH/astc-phone-validation/session-20261105-cpudiag (+ -try1-crash).
