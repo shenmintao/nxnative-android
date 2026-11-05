@@ -247,18 +247,32 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 // Set read-only: mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
+// Under the slot mutex, as pool registration and removal are (as seedds/nxnative's nvn_dirty_protect, a41b805): a pool finalized on a game thread while the
+// replay protects its pages (a copied-pool sync, a texture upload) is then either still live here, and its removal unprotects what this protects, or already
+// gone, and nothing is protected. Between a lookup and the mprotect, a removal could otherwise unprotect the range and mark it dead, leaving read-only pages
+// that no live range owns: once the game reused the memory (or a new pool there reset the page states), its next write faulted with no owner (V2405A, BotW
+// world entry, 2026-11-05: SIGSEGV in game code at a readable address)
+static void protect_locked(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len) {
-    range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
+    if (!len) return;
+    pthread_mutex_lock(&g_slot_mu); protect_locked(addr, len); pthread_mutex_unlock(&g_slot_mu);
+}
+static void protect_locked(const void *addr, size_t len) {
+    range_t *r = find_span((uintptr_t)addr, len);
     if (!r) return;
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
-    // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing
+    // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
+    // A BUSY page is waited out (the run so far is protected first, so none of ours is BUSY meanwhile) and looked at again: an unprotect in progress leaves the
+    // page writable with a generation the caller's stamp may cover, so skipped, its later writes never faulted and its copy or texture stayed stale
+    // (seedds/nxnative a41b805, from MacNativeGames a166602)
     uintptr_t run = 0; int open = 0;
     for (uintptr_t i = p; i <= q + 1; i++) {
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
         if (took && !open) { run = i; open = 1; }
         if (!took && open) { atomic_fetch_add(&r->nmp, 1); mp(r->base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) { atomic_store(&r->span[k], (uint32_t)p + 1); atomic_store(&r->state[k], PG_PROT); } open = 0; }
+        if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
     }
 }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
