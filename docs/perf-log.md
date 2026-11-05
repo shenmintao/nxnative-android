@@ -2378,3 +2378,10 @@ Readable vendor thermal/performance configurations are archived with source path
 - Target (55 fps is out of reach sustained): the build under test packaged as `com.ludashi.benchmark` (local only), balanced mode, `DM_FPS_TARGET=30` (the game's native rate), otherwise the acceptance env; owned Plateau seed, fixed view, 60 s warmup + 8 consecutive 120 s windows (~17 min). Pass: every window mean >= 29.5 fps, intervals > 50 ms <= 1 % of the window's frames, 1% low >= 20 fps; correctness gate unchanged (world renders, no GPU fault, no new RED).
 - A/B for changes: each run plays 6 min to thermal steady state, then one 120 s window; OFF/ON/ON/OFF, uncapped (60 target); valid if >= +1 fps and both ON above both OFF (steady-state spread ~+-0.5 fps, 2026-11-05 W4-W8).
 - Means: more CPU/GPU overlap first (the user's choice), CPU savings second (power budget).
+
+### Stable-30 acceptance baseline (failed), 2026-11-05
+
+- ludashi-debug 284120dc (a91e8e91 code), balanced, `DM_FPS_TARGET=30`, acceptance protocol (60 s + 8 x 120 s); started 13 min after the 17 min uncapped run (skin 40.1 C at launch).
+- fps by window: 29.94, 28.14, 25.40, 24.24, 23.43, 21.30, 19.05, 19.26; > 50 ms 0.3 % then 2.6-45 %; 1% low 18.9 then 11-15. Fails all three criteria in every window but W1's mean.
+- GPU busy clock 608 -> 565 -> 450 -> 338 MHz (W7-W8, GPU idle 0.2 %: saturated, 44 ms a frame); replay 10.3 -> 19-27 ms; skin held 44.5-45.3 C throughout. Racing reads 0.
+- Reading: heat soak lowers the budget further after ~25-30 min of play (the cool-start uncapped run held ~555 MHz for 17 min). With the GPU saturated, CPU/GPU overlap has nothing left to fill; stable 30 needs ~35 % less GPU time a frame (or more of the power budget for the GPU). The approved steady-state chain trace was not taken (the phone slept after the first part's restore; stopped before it touched the phone). Evidence: BENCH/astc-phone-validation/session-20261105-stable30-base.
