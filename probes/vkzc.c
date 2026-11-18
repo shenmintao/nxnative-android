@@ -137,8 +137,12 @@ static size_t gpu_copy_check(VkBuffer s, VkBuffer d, uint32_t *S, uint32_t *D, u
 }
 
 int main(int argc, char **argv) {
-    void *lib = dlopen("libvulkan.so", RTLD_NOW);
-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    const char *drv = getenv("VK_DRIVER");   // a Vulkan ICD .so used directly, without the system loader (as in vkprobe.c)
+    void *lib = dlopen(drv ? drv : "libvulkan.so", RTLD_NOW);
+    if (!lib) { printf("no %s: %s\n", drv ? drv : "libvulkan.so", dlerror()); return 1; }
+    if (drv) { VkResult (VKAPI_PTR *neg)(uint32_t *) = (VkResult (VKAPI_PTR *)(uint32_t *))dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+               uint32_t iv = 5; if (neg) neg(&iv); vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr"); printf("driver %s (ICD interface %u)\n", drv, iv); }
+    else vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     VkInstance inst = VK_NULL_HANDLE;
 #define IGET(n) n = (PFN_##n)vkGetInstanceProcAddr(inst, #n)
     IGET(vkCreateInstance);

@@ -30,9 +30,16 @@ static int has_ext(VkExtensionProperties *e, uint32_t n, const char *name) { for
 static int zero_copy_test(VkPhysicalDevice pd, uint32_t qf, int bda, VkDeviceSize align, uint32_t *out_types);
 
 int main(void) {
-    void *lib = dlopen("libvulkan.so", RTLD_NOW);
-    if (!lib) { printf("no libvulkan.so: %s\n", dlerror()); return 1; }
-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    // VK_DRIVER=<path to a Vulkan ICD .so> (e.g. a Mesa PanVK package): use that driver directly, without the system loader
+    const char *icd = getenv("VK_DRIVER");
+    void *lib = dlopen(icd ? icd : "libvulkan.so", RTLD_NOW);
+    if (!lib) { printf("no %s: %s\n", icd ? icd : "libvulkan.so", dlerror()); return 1; }
+    if (icd) {
+        VkResult (VKAPI_PTR *neg)(uint32_t *) = (VkResult (VKAPI_PTR *)(uint32_t *))dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+        uint32_t iv = 5; if (neg) neg(&iv);
+        vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vk_icdGetInstanceProcAddr");
+        printf("driver %s (ICD interface %u)\n", icd, iv);
+    } else vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
 #define IGET(n) n = (PFN_##n)vkGetInstanceProcAddr(inst, #n)
     VkInstance inst = VK_NULL_HANDLE;
     IGET(vkCreateInstance); IGET(vkEnumerateInstanceVersion);
