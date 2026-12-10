@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <jni.h>
 #include <pthread.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -1036,6 +1037,7 @@ static void on_queue_destroyed(ANativeActivity *a, AInputQueue *q) { (void)a; AI
 // ---- the host ----
 int main(int argc, char **argv);   // dm/host/main.c
 static void env_file(const char *path);
+static void ssbs_apply(void);
 static void assets_progress(uint64_t done, uint64_t total, void *ctx) {
     if (!g_data_progress) return;
     JNIEnv *env = ctx;
@@ -1075,6 +1077,7 @@ static void *host_thread(void *a) {
     snprintf(p, sizeof p, "%s/nintendo_ext.ttf", g_data_root);
     if (!access(p, R_OK)) setenv("DM_FONT_DIR", g_data_root, 0);
     snprintf(p, sizeof p, "%s/env.txt", g_data_root); env_file(p);
+    ssbs_apply();
     if (embedded) {
         snprintf(p, sizeof p, "%s/aoc", g_data_root); setenv("DM_AOC_DIR", p, 1);
         // The generated environment names the external pack. Embedded files
@@ -1101,6 +1104,22 @@ static void *host_thread(void *a) {
     int rc = main(2, argv);
     LOG("host returned %d", rc);
     _exit(rc);
+}
+// DM_SSBS=1 (start-up): set PSTATE.SSBS (speculative store bypass allowed) on the host thread before it starts the game, so the threads it creates inherit
+// it. An app's seccomp filter makes an arm64 kernel force the Spectre-v4 mitigation on the process unless it was installed with SECCOMP_FILTER_FLAG_SPEC_ALLOW;
+// EL0 may set the bit itself where HWCAP_SSBS says so (Bannerlator's "Force SSBS", Wine MR 12262: Wine cleared it on signal returns). Logged either way
+#ifndef HWCAP_SSBS
+#define HWCAP_SSBS (1 << 28)
+#endif
+static int ssbs_read(void) { uint64_t v; __asm__ volatile("mrs %0, s3_3_c4_c2_6" : "=r"(v)); return (int)(v >> 12 & 1); }
+static void ssbs_apply(void) {
+    char kern[96] = "?"; FILE *f = fopen("/proc/self/status", "r");
+    if (f) { char b[256]; while (fgets(b, sizeof b, f)) if (!strncmp(b, "Speculation_Store_Bypass:", 25)) { char *s = b + 25; while (*s == ' ' || *s == '\t') s++;
+                 s[strcspn(s, "\n")] = 0; snprintf(kern, sizeof kern, "%s", s); break; } fclose(f); }
+    if (!(getauxval(AT_HWCAP) & HWCAP_SSBS)) { LOG("[cpu] speculative store bypass: kernel '%s', no HWCAP_SSBS", kern); return; }
+    int before = ssbs_read(); const char *e = getenv("DM_SSBS");
+    if (e && atoi(e) == 1) __asm__ volatile(".inst 0xd503413f" ::: "memory");   // msr ssbs, #1
+    LOG("[cpu] speculative store bypass: kernel '%s', SSBS %d -> %d (DM_SSBS=%s)", kern, before, ssbs_read(), e ? e : "unset");
 }
 static void env_file(const char *path) {   // KEY=VALUE per line (# comments): switches without rebuilding, as the iOS app's Documents/env.txt
     FILE *f = fopen(path, "r"); char line[1024];

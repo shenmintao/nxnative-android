@@ -225,10 +225,27 @@ void vk_init(void) {
     V.has_astc_decode = !V.has_bc && V.has_astc && has_ext(ex, ne, "VK_EXT_astc_decode_mode");
     if (V.has_astc_decode) on[non++] = "VK_EXT_astc_decode_mode";
     V.max_aniso = V.props.limits.maxSamplerAnisotropy;
+    VkPhysicalDevicePipelineRobustnessFeaturesEXT fpr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+    VkPhysicalDevicePipelineRobustnessPropertiesEXT prp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES_EXT};
+    { const char *e = getenv("DM_VK_PIPE_ROBUST");
+      if (e && atoi(e) && has_ext(ex, ne, "VK_EXT_pipeline_robustness") && non < 64) {
+          VkPhysicalDeviceFeatures2 qf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fpr};
+          vkGetPhysicalDeviceFeatures2(V.pd, &qf);
+          VkPhysicalDeviceProperties2 qp2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &prp};
+          vkGetPhysicalDeviceProperties2(V.pd, &qp2);
+          if (fpr.pipelineRobustness) {
+              V.has_pipe_robust = 1;
+              on[non++] = "VK_EXT_pipeline_robustness";
+              VKLOG("VK_EXT_pipeline_robustness on (defaults: sbuf %d ubuf %d vtx %d img %d)",
+                    prp.defaultRobustnessStorageBuffers, prp.defaultRobustnessUniformBuffers,
+                    prp.defaultRobustnessVertexInputs, prp.defaultRobustnessImages);
+          }
+      } else if (e && atoi(e)) VKLOG("VK_EXT_pipeline_robustness unavailable"); }
     // enable: everything the shaders may use that the device has
     VkPhysicalDeviceFeatures en = ff.features; en.robustBufferAccess = 0; en.shaderFloat64 = 0;
-    en.robustBufferAccess = vk_mali_robust(V.props.vendorID, ff.features.robustBufferAccess) ? VK_TRUE : VK_FALSE;   // Mali only (mali_probe.h)
+    en.robustBufferAccess = !V.has_pipe_robust && vk_mali_robust(V.props.vendorID, ff.features.robustBufferAccess) ? VK_TRUE : VK_FALSE;   // Mali only (mali_probe.h)
     if (en.robustBufferAccess) VKLOG("robustBufferAccess on (Mali: out-of-range buffer reads fault without it)");
+    else if (V.has_pipe_robust) VKLOG("device robustBufferAccess off (per-pipeline robustness active)");
 #ifndef DM_RELEASE
     else if (getenv("DM_VK_X_ROBUST")) VKLOG("DM_VK_X_ROBUST: robustBufferAccess off");
 #endif
@@ -243,11 +260,24 @@ void vk_init(void) {
     t->pNext = V.has_xfb ? (VkBaseOutStructure *)&fxf : (VkBaseOutStructure *)&fu8;
     fdb.descriptorBufferCaptureReplay = fdb.descriptorBufferImageLayoutIgnored = fdb.descriptorBufferPushDescriptors = 0;
     fdb.pNext = ff.pNext;
-    VkPhysicalDeviceFeatures2 enf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, V.descriptor_buffer ? (void *)&fdb : ff.pNext, en};
+    fpr.pNext = V.descriptor_buffer ? (void *)&fdb : ff.pNext;
+    VkPhysicalDeviceFeatures2 enf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, V.has_pipe_robust ? (void *)&fpr : fpr.pNext, en};
     float prio = 1;
-    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};
+    // DM_VK_QUEUE_PRIORITY=high|realtime (start-up): the queue's global priority (Bannerlator asks HIGH on Mali for its compositor's queue). A driver that
+    // refuses it gets the device made again at the default priority
+    const char *qprio = getenv("DM_VK_QUEUE_PRIORITY");
+    int gp_rt = qprio && !strcmp(qprio, "realtime"), gp_on = qprio && (gp_rt || !strcmp(qprio, "high")) && non < 64 &&
+        (has_ext(ex, ne, "VK_KHR_global_priority") || has_ext(ex, ne, "VK_EXT_global_priority"));
+    VkDeviceQueueGlobalPriorityCreateInfoKHR gp = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, NULL,
+        gp_rt ? VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR : VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR};
+    if (gp_on) on[non++] = has_ext(ex, ne, "VK_KHR_global_priority") ? "VK_KHR_global_priority" : "VK_EXT_global_priority";
+    VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, gp_on ? &gp : NULL, 0, V.qf, 1, &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enf, 0, 1, &qci, 0, NULL, non, on, NULL};
-    VKCHK(vkCreateDevice(V.pd, &dci, NULL, &V.dev));
+    VkResult dres = vkCreateDevice(V.pd, &dci, NULL, &V.dev);
+    if (gp_on && dres < 0) { VKLOG("queue global priority %s refused (%d): default priority", qprio, dres); qci.pNext = NULL; dci.enabledExtensionCount = --non; dres = vkCreateDevice(V.pd, &dci, NULL, &V.dev); }
+    else if (gp_on) VKLOG("queue global priority %s", qprio);
+    else if (qprio) VKLOG("queue global priority %s unavailable", qprio);
+    VKCHK(dres);
     vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)p_vkGetInstanceProcAddr(V.inst, "vkGetDeviceProcAddr");
 #define VK_LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "KHR"); if (!f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);   // a promoted function by its extension's name (Vulkan 1.1 / 1.2 devices)
     VK_DEV_FNS(VK_LOADD)
@@ -442,6 +472,7 @@ void mtl_pool_del(const void *mem) {
         g_pool_dels++; pool_log("del", &p);
         pthread_rwlock_unlock(&g_pool_mu);
         if (p.zero_copy) pool_copy_back(&p);
+        free(p.hot);
         vk_defer_free_buffer(p.buf, p.mem);   // the AHardwareBuffer goes with the imported memory's last reference
         if (p.ahb) AHardwareBuffer_release(p.ahb);
     }
@@ -532,10 +563,15 @@ static uint64_t g_sync_bytes, g_sync_full;   // copied pools: bytes copied by th
 static void vk_pools_sync_(VkCommandBuffer cb);
 void vk_pools_sync(VkCommandBuffer cb) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vk_pools_sync_(cb); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[2] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } }
+static int hot_sync_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_VK_HOT_SYNC"); v = e && atoi(e) == 1; if (v) VKLOG("DM_VK_HOT_SYNC: hot copied-pool blocks skip mprotect"); }
+    return v;
+}
 #ifndef DM_RELEASE
 // Measurement only (debug builds): where a sync's time goes, how its dirty blocks cluster, and how much of what it copies is the completion thread's own
 // copy-back of GPU writes coming round again (those pages are dirty by our write, while the GPU copy already holds the bytes)
-static struct { uint64_t syncs, blocks, runs, rt_blocks, protect_ns, copy_ns, check_ns, cb_calls, cb_spans, cb_bytes, cb_faults, cb_ns, rt_lost, scan_ns, scans; } g_dm;
+static struct { uint64_t syncs, blocks, hot_blocks, runs, rt_blocks, protect_ns, copy_ns, check_ns, cb_calls, cb_spans, cb_bytes, cb_faults, cb_ns, rt_lost, scan_ns, scans; } g_dm;
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER; enum { RT_MAX = 8192 };
 static struct { uint64_t lo, hi; } g_rt[RT_MAX]; static int g_nrt, g_rt_over;   // copy-back spans since the last sync
 static uint64_t dm_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -543,7 +579,9 @@ static int rt_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t 
 #endif
 static void vk_pools_sync_(VkCommandBuffer cb) {
     (void)cb;
-    enum { BLK = 64 << 10 };
+    enum { BLK = 64 << 10, HOT_PROBE = 130 };
+    static uint64_t sync_seq; sync_seq++;
+    int hot_on = hot_sync_on();
 #ifndef DM_RELEASE
     static struct { uint64_t lo, hi; } rt[RT_MAX]; int nrt;
     pthread_mutex_lock(&g_rt_mu); nrt = g_nrt; memcpy(rt, g_rt, sizeof *rt * (size_t)nrt); if (g_rt_over) g_dm.rt_lost++; g_nrt = 0; g_rt_over = 0; pthread_mutex_unlock(&g_rt_mu);
@@ -558,6 +596,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
         if (!p->synced || !p->span) {   // untracked: every sync copies all of it, as before
             if (p->span) nvn_dirty_protect(lo, size);
             memcpy(p->shadow, lo, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->stamp0 = p->stamp = st; continue; }
+        if (hot_on && !p->hot) { size_t nb = (size_t)((size + BLK - 1) >> 16); p->hot = calloc(nb, 1); if (p->hot) p->nhot = nb; }
         // judged against the sync before the last: a write whose fault took its generation before the last sync's stamp but stored it after that sync looked
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
 #ifndef DM_RELEASE
@@ -565,20 +604,36 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
 #endif
         for (uint64_t off = 0; off < size; off += BLK) {
             uint64_t n = size - off < BLK ? size - off : BLK;
+            size_t bi = (size_t)(off >> 16);
+            uint8_t *hb = hot_on && p->hot && bi < p->nhot ? &p->hot[bi] : NULL;
+            int is_hot = hb && *hb >= 2 && *hb < HOT_PROBE;
+            int probe = hb && *hb == HOT_PROBE;
 #ifndef DM_RELEASE
-            int dirty = nvn_dirty_since_span(p->span, lo + off, n, p->stamp0);
-            if (!dirty) { prev = 0; continue; }
+            int dirty = is_hot || probe ? 1 : nvn_dirty_since_span(p->span, lo + off, n, p->stamp0);
+            if (!dirty) { if (hb) *hb = 0; prev = 0; continue; }
             uint64_t t1 = dm_ns();
             g_dm.blocks++; if (!prev) g_dm.runs++; prev = 1;
+            if (is_hot) {
+                (*hb)++; g_dm.hot_blocks++;
+                uint64_t t2 = dm_ns(); memcpy(p->shadow + off, lo + off, n); uint64_t t3 = dm_ns();
+                g_dm.check_ns += t2 - t1; g_dm.copy_ns += t3 - t2; spent0 += t2 - t1; g_sync_bytes += n; continue;
+            }
             if (!(g_dm.blocks & 15)) { uint64_t s0 = dm_ns(); (void)nvn_dirty_tracked(lo + off, n); g_dm.scan_ns += dm_ns() - s0; g_dm.scans++; t1 = dm_ns(); }   // a sample of the range lookup every protect and fault does
             { uint64_t a = p->lo + off, b = a + n; int k = 0, hi = nrt;   // the first copy-back span ending after a
               while (k < hi) { int m = (k + hi) / 2; if (rt[m].lo < b) k = m + 1; else hi = m; }
               for (int j = k - 1; j >= 0 && j >= k - 64; j--) if (rt[j].hi > a && rt[j].lo < b) { g_dm.rt_blocks++; break; } }
-            nvn_dirty_protect(lo + off, n); uint64_t t2 = dm_ns(); memcpy(p->shadow + off, lo + off, n); uint64_t t3 = dm_ns();
+            if (probe) { *hb = 1; nvn_dirty_protect(lo + off, n); }
+            else if (hb && *hb == 1) { *hb = (uint8_t)(2 + ((bi + (unsigned)sync_seq) & 63)); nvn_dirty_release(lo + off, n); }
+            else { if (hb) *hb = 1; nvn_dirty_protect(lo + off, n); }
+            uint64_t t2 = dm_ns(); memcpy(p->shadow + off, lo + off, n); uint64_t t3 = dm_ns();
             g_dm.protect_ns += t2 - t1; g_dm.copy_ns += t3 - t2; g_sync_bytes += n;
 #else
-            if (!nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) continue;
-            nvn_dirty_protect(lo + off, n); memcpy(p->shadow + off, lo + off, n); g_sync_bytes += n;
+            if (is_hot) { (*hb)++; memcpy(p->shadow + off, lo + off, n); g_sync_bytes += n; continue; }
+            if (!probe && !nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) { if (hb) *hb = 0; continue; }
+            if (probe) { *hb = 1; nvn_dirty_protect(lo + off, n); }
+            else if (hb && *hb == 1) { *hb = (uint8_t)(2 + ((bi + (unsigned)sync_seq) & 63)); nvn_dirty_release(lo + off, n); }
+            else { if (hb) *hb = 1; nvn_dirty_protect(lo + off, n); }
+            memcpy(p->shadow + off, lo + off, n); g_sync_bytes += n;
 #endif
         }
 #ifndef DM_RELEASE
@@ -590,9 +645,9 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
     static uint64_t n, last; if (++n % 600 == 0) { VKLOG("copied pools: %.1f MB synced in the last 600 submissions (%.2f MB each), %llu full copies so far", (g_sync_bytes - last) / 1048576.0, (g_sync_bytes - last) / 600.0 / 1048576.0, (unsigned long long)g_sync_full); last = g_sync_bytes;
 #ifndef DM_RELEASE
         { int live, used; uint64_t adds; nvn_dirty_slot_stats(&live, &used, &adds); uint64_t s = g_dm.syncs ? g_dm.syncs : 1, c = g_dm.cb_calls ? g_dm.cb_calls : 1;
-          VKLOG("copied pools per sync (last %llu): %.1f dirty blocks in %.1f runs, %.1f of them overlapping our copy-back since the last sync%s; protect %.3f ms, copy %.3f ms, checks %.3f ms; "
+          VKLOG("copied pools per sync (last %llu): %.1f dirty blocks (%.1f hot) in %.1f runs, %.1f of them overlapping our copy-back since the last sync%s; protect %.3f ms, copy %.3f ms, checks %.3f ms; "
                 "copy-back per completion (%llu): %.1f spans, %.3f MB, %.1f write faults, %.3f ms; %d tracked ranges (%d slots), one range lookup %.1f us",
-                (unsigned long long)g_dm.syncs, g_dm.blocks / (double)s, g_dm.runs / (double)s, g_dm.rt_blocks / (double)s, g_dm.rt_lost ? " (span list overflowed)" : "",
+                (unsigned long long)g_dm.syncs, g_dm.blocks / (double)s, g_dm.hot_blocks / (double)s, g_dm.runs / (double)s, g_dm.rt_blocks / (double)s, g_dm.rt_lost ? " (span list overflowed)" : "",
                 g_dm.protect_ns / 1e6 / s, g_dm.copy_ns / 1e6 / s, g_dm.check_ns / 1e6 / s, (unsigned long long)g_dm.cb_calls, g_dm.cb_spans / (double)c,
                 g_dm.cb_bytes / 1048576.0 / c, g_dm.cb_faults / (double)c, g_dm.cb_ns / 1e6 / c, live, used, g_dm.scans ? g_dm.scan_ns / 1e3 / g_dm.scans : 0.0);
           pthread_mutex_lock(&g_rt_mu); memset(&g_dm, 0, sizeof g_dm); pthread_mutex_unlock(&g_rt_mu); }
@@ -1210,9 +1265,70 @@ static VkMemoryBarrier2 full_barrier(void) {
     return (VkMemoryBarrier2){VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, NULL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
 }
-void vk_img_barrier_all(VkCommandBuffer cb) {
+// Full barriers and the pass-start barrier (gfx_vk.h vk_barrier_pass_start). g_bar_epoch counts the full barriers DM_VK_PASS_BARRIER=frag would keep (every
+// one but the pass starts it makes light), in either mode, so a default run already counts the vertex-stage hazards that mode would leave uncovered.
+// A full barrier in another command buffer than the submission's main one (the upload buffer's, recorded at the commit) orders nothing after the main
+// one's commands so far: it neither clears g_bar_storage_dirty nor moves the epoch.
+// vkdraws (probes/vkdraws.c, V2405A, 170 passes x 28 draws): full 8.6-13.4 ms, earlier work before the next fragment stages only 2.4-6.2 ms
+int g_bar_storage_dirty; uint64_t g_bar_epoch, g_bar_vs_hazard;
+#ifndef DM_RELEASE
+enum { BAR_SITES = 128 };
+static struct { _Atomic uint64_t key, n; const char *file; int line; } g_bar_site[BAR_SITES];
+static _Atomic uint64_t g_bar_full, g_bar_light, g_bar_pass_full;
+static void bar_count(const char *file, int line) {
+    uint64_t k = (uint64_t)(uintptr_t)file << 16 ^ (uint64_t)(uint16_t)line; unsigned h = (unsigned)((k * 0x9E3779B97F4A7C15ull) >> 57);
+    for (unsigned i = 0; i < BAR_SITES; i++) {
+        unsigned j = (h + i) & (BAR_SITES - 1); uint64_t cur = atomic_load(&g_bar_site[j].key);
+        if (!cur) { uint64_t z = 0; if (atomic_compare_exchange_strong(&g_bar_site[j].key, &z, k)) { g_bar_site[j].file = file; g_bar_site[j].line = line; cur = k; } else cur = z; }
+        if (cur == k) { atomic_fetch_add(&g_bar_site[j].n, 1); return; }
+    }
+}
+#endif
+static void barrier_full(VkCommandBuffer cb, const char *file, int line, int keep) {
     VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+    if (keep && g_cur >= 0 && cb == g_slot[g_cur].main) { g_bar_epoch++; g_bar_storage_dirty = 0; }
+#ifndef DM_RELEASE
+    bar_count(file, line); atomic_fetch_add(&g_bar_full, 1);
+#else
+    (void)file; (void)line;
+#endif
+}
+void vk_img_barrier_all_(VkCommandBuffer cb, const char *file, int line) { barrier_full(cb, file, line, 1); }
+static int pass_barrier_frag(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DM_VK_PASS_BARRIER"); m = e && !strcmp(e, "frag"); if (m) VKLOG("DM_VK_PASS_BARRIER=frag: render passes wait for earlier work in their fragment stages only"); }
+    return m;
+}
+void vk_barrier_pass_start(VkCommandBuffer cb) {
+    int light = !g_bar_storage_dirty;
+    if (!light || !pass_barrier_frag()) {
+#ifndef DM_RELEASE
+        atomic_fetch_add(&g_bar_pass_full, 1);
+#endif
+        barrier_full(cb, "(pass start)", 0, !light); return; }
+    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+#ifndef DM_RELEASE
+    atomic_fetch_add(&g_bar_light, 1);
+#endif
+}
+void vk_barrier_report(void) {
+#ifndef DM_RELEASE
+    static uint64_t hz0; uint64_t full = atomic_exchange(&g_bar_full, 0), light = atomic_exchange(&g_bar_light, 0), pfull = atomic_exchange(&g_bar_pass_full, 0);
+    char b[1400]; int o = snprintf(b, sizeof b, "barriers per frame (last 600): %.1f full (%.1f of them at pass starts), %.1f light pass starts; %.2f vertex-stage samples of an image drawn since the last kept full barrier; sites:",
+        full / 600.0, pfull / 600.0, light / 600.0, (g_bar_vs_hazard - hz0) / 600.0); hz0 = g_bar_vs_hazard;
+    for (int pick = 0; pick < 12 && o < (int)sizeof b - 64; pick++) {   // the busiest sites first
+        int best = -1; uint64_t bn = 0;
+        for (int j = 0; j < BAR_SITES; j++) { uint64_t n = atomic_load(&g_bar_site[j].n); if (n > bn && g_bar_site[j].file) { bn = n; best = j; } }
+        if (best < 0) break;
+        const char *f = strrchr(g_bar_site[best].file, '/'); f = f ? f + 1 : g_bar_site[best].file; const char *f2 = strrchr(f, '\\'); f = f2 ? f2 + 1 : f;
+        o += snprintf(b + o, sizeof b - (size_t)o, " %s:%d %.1f;", f, g_bar_site[best].line, bn / 600.0); atomic_store(&g_bar_site[best].n, 0);
+    }
+    for (int j = 0; j < BAR_SITES; j++) atomic_store(&g_bar_site[j].n, 0);
+    VKLOG("%s", b);
+#endif
 }
 void vk_gpu_wrote(uint64_t a, uint64_t n);
 void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {

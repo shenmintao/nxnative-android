@@ -27,6 +27,8 @@ class ComputePrewarm(unittest.TestCase):
         code += 'static nvn_hmap g_cpipes = {.klen=24}, g_pipes = {.klen=sizeof(pkey)};\nstatic FILE *g_prec;\n'
         code += '\n'.join(re.findall(r'^#define PIPE_MAGIC[^\n]*', source, re.M)) + '\n'
         code += source[source.index('enum { PREC_Q ='):source.index('static pkey *g_pw;')]
+        code += function(source, 'static uint32_t pipe_robust_mask(') + '\n'
+        code += function(source, 'static void fill_pipe_robust(') + '\n'
         code += function(source, 'static VkPipeline compute_pipeline(') + '\n'
         code += 'static pkey *g_pw; static size_t g_pw_n; static volatile size_t g_pw_next, g_pw_done; static int g_pw_workers;\n'
         code += 'static void pair_warm_ready(void) {}\n'

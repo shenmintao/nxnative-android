@@ -104,8 +104,9 @@ int main(int argc, char **argv) {
     CK(vkEndCommandBuffer(cbuf)); CK(vkQueueSubmit(q, 1, &si, fence)); CK(vkWaitForFences(dev, 1, &fence, 1, ~0ull)); CK(vkResetFences(dev, 1, &fence));
     // BAR=full (default, gfx_vk_exec.c's vk_img_barrier_all), BAR=frag (attachment writes before the next pass's fragment work only: its vertex/binning
     // work may overlap the last pass's fragment work), BAR=none
-    const char *bar = getenv("BAR"); int bmode = bar && !strcmp(bar, "none") ? 0 : bar && !strcmp(bar, "frag") ? 2 : 1;
-    printf("barrier before each pass: %s\n", bmode == 0 ? "none" : bmode == 2 ? "attachment -> fragment" : "full");
+    // BAR=frag2: every earlier stage (ALL_COMMANDS, memory writes) before the next pass's fragment stages only
+    const char *bar = getenv("BAR"); int bmode = bar && !strcmp(bar, "none") ? 0 : bar && !strcmp(bar, "frag") ? 2 : bar && !strcmp(bar, "frag2") ? 3 : 1;
+    printf("barrier before each pass: %s\n", bmode == 0 ? "none" : bmode == 2 ? "attachment -> fragment" : bmode == 3 ? "all -> fragment" : "full");
     double rec[64]; uint32_t seed = 12345;
     for (int r = 0; r < R; r++) {   // record the frame R times: the driver's CPU cost (the last recording is the one submitted)
         CK(vkResetCommandBuffer(cbuf, 0)); double t0 = now_ms();
@@ -115,6 +116,11 @@ int main(int argc, char **argv) {
         VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; VkRect2D sc = {{0, 0}, {W, H}};
         for (uint32_t p = 0; p < P; p++) {
             if (bmode == 1) vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            else if (bmode == 3) {
+                VkMemoryBarrier fb3 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &fb3, 0, NULL, 0, NULL);
+            }
             else if (bmode == 2) {
                 VkMemoryBarrier fb2 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};

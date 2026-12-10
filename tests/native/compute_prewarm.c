@@ -18,7 +18,7 @@
 #define sysconf(...) 8
 #define pthread_setname_np(...) ((void)0)
 typedef struct { uint64_t key; VkDescriptorSetLayout dsl; int set; } vkshader_t;
-static struct { VkDevice dev; VkPipelineCache pcache; int descriptor_buffer; } V = {(VkDevice)2, (VkPipelineCache)3, 1};
+static struct { VkDevice dev; VkPipelineCache pcache; int descriptor_buffer, has_pipe_robust; } V = {(VkDevice)2, (VkPipelineCache)3, 1, 0};
 static vkshader_t shaders[2] = {{17, (VkDescriptorSetLayout)4, 0}, {18, (VkDescriptorSetLayout)5, 0}};
 static _Atomic unsigned created, destroyed, observed;
 static unsigned graphics_calls;

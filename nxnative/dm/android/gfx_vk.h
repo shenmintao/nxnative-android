@@ -53,7 +53,7 @@ typedef struct {
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
     int has_bc, has_astc, has_astc_decode, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_format_list, has_timeline;
-    int has_depth_range_unrestricted;
+    int has_depth_range_unrestricted, has_pipe_robust;
     int cmp_color[2];                   // the driver declares depth comparison on R32_SFLOAT / R16_UNORM colour views (VkFormatProperties3; gfx_vk_tex.c vk_tex_compare_view_mode)
     int vertex_stores;                  // enabled vertexPipelineStoresAndAtomics, not just advertised support
     float max_aniso;
@@ -80,7 +80,7 @@ void vk_encode_defer_part(VkQueue queue, VkCommandBuffer main, VkCommandBuffer u
                           int main_count, int stamp, vk_deferred_part_state *state);
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory (AHardwareBuffer mapped over it) ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced; uint64_t stamp, stamp0; const void *span; } vkpool_t;   // serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced; uint64_t stamp, stamp0; const void *span; uint8_t *hot; size_t nhot; } vkpool_t;   // serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span: a copied pool's incremental sync; hot: DM_VK_HOT_SYNC block states
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
 int vk_buf_range_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, uint64_t *available);   // also the bytes from addr to the pool's end, from the same lookup
@@ -151,6 +151,7 @@ struct vkimg {
     uint64_t pool; int64_t off, size; int flags;   // its storage (pool, offset, layout size) and NVN texture flags: images over the same memory find each other
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
+    uint64_t bar_epoch;               // 1 + g_bar_epoch when it was last an attachment (vk_barrier_pass_start's hazard count)
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
 vkimg_t *vk_tex_lossless(const tex_t *t);                        // before a transfer/write/reinterpretation of a sidecar image
@@ -172,7 +173,16 @@ VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int)
 VkSampler vk_dummy_sampler(void);
 VkBufferView vk_dummy_tbuf(int storage);
 void vk_end_pass_land(void);   // vk_end_pass, then the deferred uniform updates land (before copies, dispatches, the submission's end)
-void vk_img_barrier_all(VkCommandBuffer cb);   // version 1: one global memory barrier (all images stay in GENERAL)
+void vk_img_barrier_all_(VkCommandBuffer cb, const char *file, int line);   // version 1: one global memory barrier (all images stay in GENERAL)
+#define vk_img_barrier_all(cb) vk_img_barrier_all_((cb), __FILE__, __LINE__)   // (debug builds count them by call site: vk_barrier_report)
+// The barrier before a render pass begins. DM_VK_PASS_BARRIER=frag (start-up): earlier work before this pass's fragment stages only, so the pass's
+// vertex and binning work may overlap the last pass's fragment work on a tiler; a full barrier still when a shader wrote storage (buffer, image, transform
+// feedback) since the last full one (g_bar_storage_dirty). Not covered in that mode: a vertex shader sampling an image an earlier pass drew (counted)
+void vk_barrier_pass_start(VkCommandBuffer cb);
+extern int g_bar_storage_dirty;    // a shader wrote storage since the last full barrier
+extern uint64_t g_bar_epoch;       // full barriers recorded so far (images drawn since the last one carry it: vkimg_t bar_epoch)
+extern uint64_t g_bar_vs_hazard;   // vertex-stage samples of an image drawn since the last full barrier
+void vk_barrier_report(void);      // per present over the last 600 (debug builds; gfx_vk_present.c)
 void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im);   // first use: transition from UNDEFINED to GENERAL (and upload a packaged texture)
 void vk_linear_writeback(VkCommandBuffer cb, vkimg_t *im); // after an image write, publish linear colour texels into their NVN pool
 

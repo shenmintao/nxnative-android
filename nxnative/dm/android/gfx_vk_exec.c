@@ -64,6 +64,7 @@ static void prewarm_start(void); static void compute_warm_start(void);
 static uint64_t g_set_epoch = 1;   // the submission the descriptor set cache belongs to (stage_set)
 static vkimg_t *g_storage_images[6][96]; static uint8_t g_storage_count[6];
 static void storage_image_note(int st, vkimg_t *im) {
+    if (im) g_bar_storage_dirty = 1;   // (vk_barrier_pass_start)
     if (im && g_storage_count[st] < 96) g_storage_images[st][g_storage_count[st]++] = im;
 }
 static void storage_images_written(int st) {
@@ -516,6 +517,7 @@ static int pass_commit(void) {
     } else { vkCmdBeginRendering(vk_cmd(), &P_ri); S.rp_pass = 0; }
     S.pass_open = 1; g_vkst.passes++; g_sub_pass++;
     for (int i = 0; i < 9; i++) { vkimg_t *a = P_att[i].im; if (a && a->rt_last != g_tex_frame + 1) { a->rt_frames = a->rt_last == g_tex_frame ? a->rt_frames + 1 : 1; a->rt_last = g_tex_frame + 1; } }   // (async_pipe)
+    for (int i = 0; i < 9; i++) if (P_att[i].im) P_att[i].im->bar_epoch = g_bar_epoch + 1;   // (vk_barrier_pass_start's vertex-stage hazard count)
     { extern uint64_t g_cmd_gen; g_cmd_gen++; }   // the bind cache starts empty in each pass: Adreno does not keep the state a pass's draws set for the next pass (XC3 drew its lighting black)
     if (g_x_tracepass == -2) { g_x_listpasses = 1; VKLOG("--- pass %d: %ux%u, colour formats %d %d, depth format %d", g_sub_pass - 1, S.pass_w, S.pass_h, S.cfmt[0], S.cfmt[1], S.dfmt); }
     if (g_x_traceframe[0]) {   // DM_VK_TRACE_FRAME=WxH[:fmt[:fmt]] (live): trace every pass of the next submission whose targets match (a whole effect chain in one log)
@@ -834,7 +836,7 @@ rebuild_views:;
       for (int i = 0; i < ncol; i++) if (ca[i].imageView) { vkimg_t *im2; vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, 1, &im2); cs[i] = im2 ? im2->samples : 0; if (cs[i] > 1) any = 1; if (!s0) s0 = cs[i]; else if (cs[i] != s0) mis = 1; }
       if (da.imageView) { vkimg_t *im2; vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, 1, &im2); cs[8] = im2 ? im2->samples : 0; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
-    if (!g_x_nobar) vk_img_barrier_all(cb);
+    if (!g_x_nobar) vk_barrier_pass_start(cb);
     if (cut_touch) lrz_touch(dim, 1);   // (after the barrier: the earlier command buffer's depth writes come first)
     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
     if (g_x_color) for (int i = 0; i < ncol; i++) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -1099,11 +1101,29 @@ static void pipeline_observe_end(const char *kind, uint64_t start) {
 }
 #include "vk_pipeline_jobs.h"
 
+static uint32_t pipe_robust_mask(void) {
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("DM_VK_ROBUST_MASK"); m = e ? (int)strtoul(e, NULL, 0) : 7; VKLOG("DM_VK_ROBUST_MASK=%#x", m); }
+    return (uint32_t)m;
+}
+static void fill_pipe_robust(VkPipelineRobustnessCreateInfoEXT *pr, const void *next, int compute) {
+    uint32_t m = pipe_robust_mask();
+    *pr = (VkPipelineRobustnessCreateInfoEXT){
+        VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT, next,
+        ((compute ? (m >> 3) : (m >> 2)) & 1) ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+        ((compute ? (m >> 3) : (m >> 1)) & 1) ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+        (!compute && (m & 1)) ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
+        VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT
+    };
+}
+
 static VkPipeline compute_pipeline(vkshader_t *cs, VkPipelineLayout layout, const uint64_t ck[3], int record) {
     pthread_mutex_lock(&g_pipe_mu); VkPipeline p = nvn_hm_get(&g_cpipes, ck); pthread_mutex_unlock(&g_pipe_mu);
     if (p) return p == (void *)1 ? VK_NULL_HANDLE : p;
     DM_SYNC_SCOPE("work: build compute pipeline");
+    VkPipelineRobustnessCreateInfoEXT pr;
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, vk_shader_module(cs, ck[1], ck[2], 0, 0), "main", NULL}, layout, VK_NULL_HANDLE, -1};
+    if (V.has_pipe_robust) { fill_pipe_robust(&pr, ci.pNext, 1); ci.pNext = &pr; }
     if (V.descriptor_buffer) ci.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     uint64_t observed = record ? pipeline_observe_start() : 0;
     if (vkCreateComputePipelines(V.dev, V.pcache, 1, &ci, NULL, &p)) { LOG("[RED] [vk] compute pipeline failed: %016llx", (unsigned long long)cs->key); p = (VkPipeline)1; }
@@ -1335,7 +1355,9 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
     VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, k->ncol, cf, df == VK_FORMAT_S8_UINT ? VK_FORMAT_UNDEFINED : df, has_stencil ? df : VK_FORMAT_UNDEFINED};
     VkRenderPass prp = rp_on() ? rp_compat(k->ncol, k->cfmt, k->dfmt, k->samples) : VK_NULL_HANDLE;   // with render passes, pipelines are made against a compatible one
     if (!prp && !V.has_dynrender) return (VkPipeline)1;   // no compatible render pass and no dynamic rendering: no valid pipeline (pass_commit skips such passes)
+    VkPipelineRobustnessCreateInfoEXT pr;
     VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, prp ? NULL : &rci, 0, ns, ss, &vi, &ia, NULL, &vs, &rs, &ms, &ds, &cb, &dy, layout, prp, 0, VK_NULL_HANDLE, -1};
+    if (V.has_pipe_robust) { fill_pipe_robust(&pr, ci.pNext, 0); ci.pNext = &pr; }
     if (V.descriptor_buffer) ci.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     VkResult r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &p);
     static uint64_t n; uint64_t c = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
@@ -1461,12 +1483,15 @@ static int tex_desc_for(int st, const dmsv_bind *b, uint64_t h, VkDescriptorImag
 #ifndef DM_RELEASE
         if (!storage) mali_sample(st, b, h, use, ii, g_tvc[ck].fmt, g_tvc[ck].im, g_tvc[ck].guest_fmt, g_tvc[ck].guest_view_fmt);
 #endif
-        if (storage && g_tvc[ck].im) { g_tvc[ck].im->gpu_w = 1; storage_image_note(st, g_tvc[ck].im); } vk_texdump_note(g_tvc[ck].im); if (g_tvc[ck].num && !storage) ii->sampler = samp_for_mode(st, b, h, use, 1); return g_tvc[ck].num;
+        if (storage && g_tvc[ck].im) { g_tvc[ck].im->gpu_w = 1; storage_image_note(st, g_tvc[ck].im); } vk_texdump_note(g_tvc[ck].im);
+        if ((st == 0 || st == 2) && !storage && g_tvc[ck].im && g_tvc[ck].im->bar_epoch == g_bar_epoch + 1) g_bar_vs_hazard++;   // (vk_barrier_pass_start)
+        if (g_tvc[ck].num && !storage) ii->sampler = samp_for_mode(st, b, h, use, 1); return g_tvc[ck].num;
     }
     int num = 0;
     if (tid && g_var_now != 3 && vk_tex_by_id(tid, &v, &t) && t) {
         vkimg_t *im = NULL; ii->imageView = compare ? vk_tex_compare_view_mode(t, v, b->dim, b->flags & 1, &im, compare == 2) : vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im);
         if (storage && im) { im->gpu_w = 1; storage_image_note(st, im); }
+        if ((st == 0 || st == 2) && !storage && im && im->bar_epoch == g_bar_epoch + 1) g_bar_vs_hazard++;   // (vk_barrier_pass_start)
         if (g_tracing) VKLOG("  texture handle %#llx id %d: %ux%u nvn format %#x target %d serial %llu pool %p+%#llx size %#llx → image %p (%ux%u fmt %d layers %u levels %u) view %p", (unsigned long long)h, tid, t->d.width, t->d.height, t->d.format, t->d.target,
                              (unsigned long long)t->serial, (const void *)t->pool, (unsigned long long)t->off, (unsigned long long)t->L.size, (void *)im, im ? im->w : 0, im ? im->h : 0, im ? im->fmt : 0, im ? im->layers : 0, im ? im->levels : 0, (void *)ii->imageView);
         if (im) im->last_use = mtl_last_fence() + 1;
@@ -1609,7 +1634,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
                 // bound from the 256-byte boundary below it, the boundary the translator offsets every access from (shader_vk.py SB_ALIGN; a multiple of any device's minimum alignment)
                 const VkDeviceSize al = SB_ALIGN; if (V.props.limits.minStorageBufferOffsetAlignment > al) VKRED_ONCE(41, "storage buffer alignment %llu above %llu", (unsigned long long)V.props.limits.minStorageBufferOffsetAlignment, (unsigned long long)al);
                 bi[nw] = (VkDescriptorBufferInfo){buf, off - off % al, n + off % al};
-                if (s->buffer_writes[i]) { void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote(a, n); }   // actual storage-buffer writes, in every shader stage
+                if (s->buffer_writes[i]) { void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote(a, n); g_bar_storage_dirty = 1; }   // actual storage-buffer writes, in every shader stage
             } else bi[nw] = (VkDescriptorBufferInfo){vk_zero_buffer(), 0, 65536};
             break; }
         case RK_TEX: case RK_TEX_UBO: case RK_TEX_C2A: {
@@ -1636,6 +1661,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
             if (bv[nw] && b->kind == RK_IMG_TBUF && s->buffer_writes[i]) {
                 const vkfmt_t *f = vk_fmt(t->d.format);
                 if (f) { void vk_gpu_wrote(uint64_t a, uint64_t n); vk_gpu_wrote((uint64_t)(uintptr_t)t->mem, (uint64_t)t->d.width * f->bpb); }
+                g_bar_storage_dirty = 1;
             }
             if (!bv[nw]) bv[nw] = vk_dummy_tbuf(b->kind == RK_IMG_TBUF);
             else if (b->kind != RK_IMG_TBUF && i < 64) { int num = view_num(t, NULL); if (num == 1) g_num_um |= 1ull << i; else if (num == 2) g_num_im |= 1ull << i; }   // texel buffers read their words alike
@@ -2040,6 +2066,7 @@ static int xfb_begin(VkCommandBuffer cb) {   // inside the pass, after the pipel
     }
     vkCmdBindTransformFeedbackBuffersEXT(cb, 0, 4, b, o, n);
     vkCmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+    g_bar_storage_dirty = 1;   // (vk_barrier_pass_start: captured vertices may be read by later vertex stages)
     return 1;
 }
 static void xfb_end(VkCommandBuffer cb, int prim, uint32_t count, uint32_t inst) {   // after the draw: the capture ends and the bytes it wrote are counted
