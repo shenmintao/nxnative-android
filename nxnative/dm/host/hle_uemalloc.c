@@ -19,15 +19,16 @@
 // Fixed addresses: each row runs only on the main build it was found in (AGENTS.md)
 #include "hle.h"
 #include <malloc/malloc.h>
+#include <pthread.h>
 #include <stdatomic.h>
 
-// Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
+// Slot layouts: which slots the host fills, which drain the thread's freed ring, and which do nothing (0 ends either list); the others keep the guest's own functions
 enum { UE5, UE4_27, UE5_6 };
 // The builds and their offsets are the profile's ue_malloc.tsv (dm/games/game.py writes them into game_profile.h as DM_GAME_UE_MALLOC)
-static const struct { int nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, nothing[6]; } k_lay[] = {
-    [UE5] = { 26, 6, 7, 8, 9, 10, 11, 12, { 13, 14, 15, 19 } },      // Trim, the TLS cache setup and teardown, DumpAllocatorStats
-    [UE4_27] = { 21, 3, 4, 5, 6, 7, 8, 9, { 10, 11, 12, 16 } },
-    [UE5_6] = { 32, 6, 7, 8, 9, 10, 13, 14, { 15, 16, 17, 18, 19, 23 } },   // Trim, the four TLS cache calls, DumpAllocatorStats
+static const struct { int nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim[2], nothing[5]; } k_lay[] = {
+    [UE5] = { 26, 6, 7, 8, 9, 10, 11, 12, { 13, 15 }, { 14, 19 } },             // trim: Trim, ClearAndDisableTLSCaches; nothing: SetupTLSCaches, DumpAllocatorStats
+    [UE4_27] = { 21, 3, 4, 5, 6, 7, 8, 9, { 10, 12 }, { 11, 16 } },
+    [UE5_6] = { 32, 6, 7, 8, 9, 10, 13, 14, { 15, 19 }, { 16, 17, 18, 23 } },   // trim: Trim, ClearAndDisableTLSCaches; nothing: Setup/Mark TLS caches, DumpAllocatorStats
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; } k_ue[] = {
 #ifdef DM_GAME_UE_MALLOC
@@ -50,7 +51,12 @@ static void used(int64_t d) {
     while (after > peak && !atomic_compare_exchange_weak(&g_peak, &peak, after)) {}
     if (after > peak && after >> 28 != peak >> 28) LOG("[mem] Unreal heap (host malloc zone) up to %.2f GB in use", after / 1073741824.0);
 }
-static size_t align_of(uint32_t a) { return a > 16 ? a : 16; }   // 0 = DEFAULT_ALIGNMENT, 16 bytes as Binned3 gives
+// Unreal's virtual allocator provides a 64 KiB-aligned base for span-sized blocks. Wwise masks an
+// interior pointer to that boundary to find its header, even though it requests only 4 KiB alignment.
+static size_t align_of(size_t n, uint32_t a) {
+    size_t minimum = n >= 0x10000 ? 0x10000 : 16;
+    return a > minimum ? a : minimum;
+}
 static bool zone_alignment_suffices(size_t alignment, size_t n) {
 #ifdef __ANDROID__
     // Bionic can return an 8-byte aligned block for requests below 16 bytes.
@@ -61,17 +67,88 @@ static bool zone_alignment_suffices(size_t alignment, size_t n) {
 #endif
 }
 static void *alloc(size_t n, uint32_t a) {
-    size_t alignment = align_of(a);
+    size_t alignment = align_of(n, a);
     void *p = zone_alignment_suffices(alignment, n) ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
     if (p) used((int64_t)malloc_size(p));
     return p;
 }
-static void release(void *p) { if (p) { used(-(int64_t)malloc_size(p)); malloc_zone_free(g_zone, p); } }
+// FMallocBinned3 leaves a freed small block untouched in a per-thread, per-size-class cache until it is reused, and games depend on it: TMap::Add(Key, *Found) grows the map, freeing the
+// block Found points into, and only then copies from it (SHIN MEGAMI TENSEI V: Vengeance's battle tasks), and XSAPI/Xal in Grounded reads a 16-byte XTaskQueue handle after closing it across
+// intervening allocations. Each thread keeps power-of-two size-class rings up to FREED_MAX intact (8 KiB per class for 16..512 B, 16 slots for 1..4 KiB, 8 slots for 8..32 KiB: at most
+// 608 KiB of blocks per allocating thread), and really frees the displaced block. Thread exit, Trim and TLS-cache teardown drain every ring (ported from seedds/nxnative b2961806).
+enum { FREED_MAX = 32 << 10, FREED_CLASSES = 12, FREED_SLOTS = 1080 };
+static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
+    {    0, 511 },   // <= 16 B   (8 KiB)
+    {  512, 255 },   // <= 32 B   (8 KiB)
+    {  768, 127 },   // <= 64 B   (8 KiB)
+    {  896,  63 },   // <= 128 B  (8 KiB)
+    {  960,  31 },   // <= 256 B  (8 KiB)
+    {  992,  15 },   // <= 512 B  (8 KiB)
+    { 1008,  15 },   // <= 1 KiB  (16 KiB)
+    { 1024,  15 },   // <= 2 KiB  (32 KiB)
+    { 1040,  15 },   // <= 4 KiB  (64 KiB)
+    { 1056,   7 },   // <= 8 KiB  (64 KiB)
+    { 1064,   7 },   // <= 16 KiB (128 KiB)
+    { 1072,   7 },   // <= 32 KiB (256 KiB)
+};
+typedef struct { void *slots[FREED_SLOTS]; uint32_t next[FREED_CLASSES]; } ue_freed_ring_t;
+static unsigned freed_class(size_t n) {
+    if (n <= 16) return 0;
+    return (unsigned)(sizeof(unsigned) * 8 - 4 - (size_t)__builtin_clz((unsigned)(n - 1)));
+}
+static pthread_key_t g_freed_key;
+static pthread_once_t g_freed_once = PTHREAD_ONCE_INIT;
+static int g_freed_key_ready;
+static void freed_ring_destroy(void *arg) {
+    ue_freed_ring_t *r = arg;
+    if (g_zone) {
+        for (unsigned i = 0; i < FREED_SLOTS; i++) if (r->slots[i]) malloc_zone_free(g_zone, r->slots[i]);
+    }
+    free(r);
+}
+static void freed_key_init(void) { g_freed_key_ready = pthread_key_create(&g_freed_key, freed_ring_destroy) == 0; }
+static ue_freed_ring_t *freed_ring_get(bool create) {
+    pthread_once(&g_freed_once, freed_key_init);
+    if (!g_freed_key_ready) return NULL;
+    ue_freed_ring_t *r = pthread_getspecific(g_freed_key);
+    if (!r && create) {
+        r = calloc(1, sizeof *r);
+        if (r && pthread_setspecific(g_freed_key, r) != 0) { free(r); r = NULL; }
+    }
+    return r;
+}
+static void ue_freed_drain_thread(void) {
+    ue_freed_ring_t *r = freed_ring_get(false);
+    if (!r) return;
+    pthread_setspecific(g_freed_key, NULL);
+    freed_ring_destroy(r);
+}
+static void release(void *p) {
+    if (!p) return;
+    size_t n = malloc_size(p);
+    used(-(int64_t)n);
+    if (n <= FREED_MAX) {
+        ue_freed_ring_t *r = freed_ring_get(true);
+        if (r) {
+            unsigned c = freed_class(n);
+            unsigned i = k_freed_ring[c].off + (r->next[c]++ & k_freed_ring[c].mask);
+            void *old = r->slots[i];
+            r->slots[i] = p;
+            p = old;
+        }
+    }
+    if (p) malloc_zone_free(g_zone, p);
+}
 static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     if (!p) return alloc(n, a);
     if (!n) { release(p); return NULL; }
     size_t old = malloc_size(p);
-    size_t alignment = align_of(a);
+    size_t alignment = align_of(n, a);
+    if (old <= FREED_MAX) {
+        if (n <= old && (n > old / 2 || malloc_good_size(n) >= old) && !((uintptr_t)p & (alignment - 1))) return p;
+        void *moved = alloc(n, a); if (!moved) return NULL;
+        memcpy(moved, p, old < n ? old : n); release(p); return moved;
+    }
     if (zone_alignment_suffices(alignment, n)) { void *q = malloc_zone_realloc(g_zone, p, n); if (q) used((int64_t)malloc_size(q) - (int64_t)old); return q; }
     if (!((uintptr_t)p & (alignment - 1)) && old >= n) return p;
     void *q = alloc(n, a); if (!q) return NULL;
@@ -93,7 +170,8 @@ static void *m_TryRealloc(void *self, void *p, size_t n, uint32_t a) { (void)sel
 static void m_Free(void *self, void *p) { (void)self; release(p); }
 static size_t m_QuantizeSize(void *self, size_t n, uint32_t a) { (void)self; (void)a; return malloc_good_size(n); }
 static bool m_GetAllocationSize(void *self, void *p, size_t *out) { (void)self; if (!p) return false; *out = malloc_size(p); return true; }
-static void m_Nothing(void *self) { (void)self; }   // Trim (its bool argument is ignored), the thread-local cache setup and teardown, DumpAllocatorStats
+static void m_Trim(void *self) { (void)self; ue_freed_drain_thread(); }
+static void m_Nothing(void *self) { (void)self; }   // Setup/Mark TLS caches, DumpAllocatorStats
 static void *g_vt[NSLOT];
 static const char *g_what;
 
@@ -114,7 +192,8 @@ void dm_ue_malloc_install(void) {
             g_vt[k_lay[L].malloc_] = (void *)m_Malloc; g_vt[k_lay[L].try_malloc] = (void *)m_TryMalloc; g_vt[k_lay[L].realloc_] = (void *)m_Realloc;
             g_vt[k_lay[L].try_realloc] = (void *)m_TryRealloc; g_vt[k_lay[L].free_] = (void *)m_Free;
             g_vt[k_lay[L].quantize] = (void *)m_QuantizeSize; g_vt[k_lay[L].get_size] = (void *)m_GetAllocationSize;
-            for (int s = 0; s < 6 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
+            for (int s = 0; s < 2 && k_lay[L].trim[s]; s++) g_vt[k_lay[L].trim[s]] = (void *)m_Trim;
+            for (int s = 0; s < 5 && k_lay[L].nothing[s]; s++) g_vt[k_lay[L].nothing[s]] = (void *)m_Nothing;
             g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = k_ue[k].what;
             if (!k_ue[k].obj) { gate_obs_set(OBS_UE_MALLOC, obj_made); continue; }
             *(void **)(b + k_ue[k].obj) = g_vt;

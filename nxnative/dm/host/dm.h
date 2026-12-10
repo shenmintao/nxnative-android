@@ -121,6 +121,7 @@ uint64_t dm_nvn_frame_count(void);
 uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)
 void dm_backtrace(uint64_t fp);
 int crash_addr_str(char *b, size_t n, uint64_t a);   // "module+off", "symbol+off" or "library+off"
+int crash_addr_str_ra(char *b, size_t n, uint64_t a);   // same, looking up a - 1 for host return addresses
 uint64_t crash_code_addr(uint64_t a);   // a return address without its pointer authentication code
 void crash_thread_name(unsigned t, char *b, size_t n);   // by thread port (the tid on Android)
 void crash_add_note_hook(void (*fn)(void));   // printed after the crashing thread's registers

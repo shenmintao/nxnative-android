@@ -1868,7 +1868,10 @@ static void tsummary(uint64_t frame) {
 #define SRN 16
 static struct { uint64_t f; int n; const char *k[64]; double v[64]; } g_sr[SRN];
 static int g_slow = -1;
-static int slow_on(void) { if (g_slow < 0) g_slow = getenv("DM_SLOWFRAME") != NULL; return g_slow; }
+static int slow_on(void) {
+    if (g_slow < 0) { const char *e = getenv("DM_SLOWFRAME"); g_slow = e && *e && strcmp(e, "0") && strcmp(e, "off"); }
+    return g_slow;
+}
 static int frame_rec(void) { return g_tsv || slow_on(); }
 static void trow(uint64_t f, const char *name, double v) {
     if (g_tsv) fprintf(g_tsv, "%llu\t%s\t%.3f\n", f, name, v);
@@ -2379,9 +2382,22 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 enum { NVRUN = 1024, VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; } vpte;
 struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun; struct { uint64_t lo, hi; } run[NVRUN]; vpte **pt; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
-static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
+static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, sorted by base, under g_vp_mu
 static _Atomic int g_vp_count;   // lock-free empty-table check for address lookups in the replay path
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
+static int vpool_first_ending_after(uint64_t lo) {   // caller holds g_vp_mu: first pool with base + len > lo (g_vp reservations are disjoint and sorted by base)
+    int l = 0, r = g_nvp;
+    while (l < r) {
+        int m = l + (r - l) / 2;
+        if ((uint64_t)(uintptr_t)g_vp[m]->base + g_vp[m]->len <= lo) l = m + 1;
+        else r = m;
+    }
+    return l;
+}
+static struct vpool *vpool_find_locked(uint64_t a) {   // caller holds g_vp_mu: pool whose [base, base + len) contains a
+    int i = vpool_first_ending_after(a);
+    return (i < g_nvp && a >= (uint64_t)(uintptr_t)g_vp[i]->base) ? g_vp[i] : NULL;
+}
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 static int vpool_any(void) { return atomic_load_explicit(&g_vp_count, memory_order_acquire) != 0; }
 static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
@@ -2411,7 +2427,9 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL 
         if (!t) { pthread_mutex_unlock(&g_vp_mu); LOG("[RED] virtual pool %p: no memory for the pool table (%d pools): it keeps the alias", (const void *)o, g_nvp); munmap(a, len); free(v->pt); free(v); return NULL; }
         g_vp = t; g_cvp = nc;
     }
-    g_vp[g_nvp++] = v; o->vp = v; atomic_fetch_add_explicit(&g_vp_count, 1, memory_order_release);
+    int ins = vpool_first_ending_after((uint64_t)(uintptr_t)v->base);
+    memmove(g_vp + ins + 1, g_vp + ins, (size_t)(g_nvp - ins) * sizeof *g_vp);
+    g_vp[ins] = v; g_nvp++; o->vp = v; atomic_fetch_add_explicit(&g_vp_count, 1, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
@@ -2430,7 +2448,11 @@ static void vpool_drop(pool_t *o) {   // caller holds the replay lock and g_vp_m
     for (int k = 0; k < v->nrun; k++) mtl_pool_del(v->base + v->run[k].lo);
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
-    for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; atomic_fetch_sub_explicit(&g_vp_count, 1, memory_order_release); break; }
+    int i = vpool_first_ending_after((uint64_t)(uintptr_t)v->base);
+    if (i < g_nvp && g_vp[i] == v) {
+        memmove(g_vp + i, g_vp + i + 1, (size_t)(g_nvp - i - 1) * sizeof *g_vp);
+        g_nvp--; atomic_fetch_sub_explicit(&g_vp_count, 1, memory_order_release);
+    }
     free(v->pt); free(v); o->vp = NULL;
 }
 static void vpool_release(pool_t *o) { replay_lock(); pthread_mutex_lock(&g_vp_mu); vpool_drop(o); pthread_mutex_unlock(&g_vp_mu); replay_unlock(); }
@@ -2782,10 +2804,11 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 int nvn_host_readable(uint64_t a, uint64_t n) {
     if (!vpool_any()) return 1;
     int ok = 1; pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a < (uint64_t)(uintptr_t)v->base || a >= (uint64_t)(uintptr_t)v->base + v->len) continue;
+    struct vpool *v = vpool_find_locked(a);
+    if (v) {
         uint64_t o = a - (uint64_t)(uintptr_t)v->base; ok = 0;
         for (int r = 0; r < v->nrun; r++) if (o >= v->run[r].lo && o + n <= v->run[r].hi) { ok = 1; break; }
-        break; }
+    }
     pthread_mutex_unlock(&g_vp_mu); return ok;
 }
 // Textures of a sparse pool, read through its page table (see the sparse pools above): whether a pool is one, a copy of a texture's bytes (unmapped pages read as 0; → bytes not mapped),
@@ -2798,11 +2821,10 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {   // caller holds 
     return v && a >= (uint64_t)(uintptr_t)v->base && a < (uint64_t)(uintptr_t)v->base + v->size ? v : NULL;
 }
 static struct vpool *vpool_address(uint64_t a, uint64_t n) {   // caller holds g_vp_mu; a whole guest range in one virtual pool
-    for (int k = 0; k < g_nvp; k++) {
-        struct vpool *v = g_vp[k]; uint64_t base = (uint64_t)(uintptr_t)v->base;
-        if (a >= base && a - base <= v->len && n <= v->len - (a - base)) return v;
-    }
-    return NULL;
+    struct vpool *v = vpool_find_locked(a);
+    if (!v) return NULL;
+    uint64_t base = (uint64_t)(uintptr_t)v->base;
+    return (a - base <= v->len && n <= v->len - (a - base)) ? v : NULL;
 }
 int nvn_sparse_pool(const void *pool) { return vpool_live(pool) != NULL; }   // no lock: set at Initialize, cleared at the first mapping (an aliased pool) or Finalize; called per texture lookup
 uint64_t nvn_sparse_gen(void) { return atomic_load(&g_vp_gen); }

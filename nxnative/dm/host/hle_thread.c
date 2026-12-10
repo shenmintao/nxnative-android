@@ -588,7 +588,7 @@ void svc_thread_dump(void) {
                     char line[1600]; int p = snprintf(line, sizeof line, "[dm] host thread %#x '%s':", ths[i], nm);
                     uint64_t fp = __darwin_arm_thread_state64_get_fp(st), pc = __darwin_arm_thread_state64_get_pc(st);
                     for (int k = 0; k < 12 && p < (int)sizeof line - 120; k++) {
-                        char b[192]; crash_addr_str(b, sizeof b, pc); p += snprintf(line + p, sizeof line - p, " %s", b);
+                        char b[192]; (k ? crash_addr_str_ra : crash_addr_str)(b, sizeof b, pc); p += snprintf(line + p, sizeof line - p, " %s", b);
                         uint64_t fr[2]; vm_size_t g2 = 0;
                         if (!fp || vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &g2) || g2 != 16 || fr[0] <= fp) break;
                         fp = fr[0]; pc = crash_code_addr(fr[1]);

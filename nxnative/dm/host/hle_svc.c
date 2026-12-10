@@ -4,10 +4,12 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <unistd.h>
-#include <unistd.h>
 #include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
+
+// hle_lifecycle.c's graceful exit; a fixture that includes this file alone still ends the process cleanly on svcExitProcess
+__attribute__((weak)) void dm_host_shutdown(const char *why) { (void)why; _exit(0); }
 
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
@@ -255,6 +257,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         pthread_mutex_unlock(&g_map_lock);
         if (mi) { uint64_t *m=(uint64_t*)mi; m[0]=base; m[1]=size; ((uint32_t*)mi)[4]=state; ((uint32_t*)mi)[5]=0; ((uint32_t*)mi)[6]=perm; ((uint32_t*)mi)[7]=0; ((uint32_t*)mi)[8]=0; }
         regs[0] = 0; regs[1] = 0; return 0;
+    }
+    case 0x07: {  // ExitProcess(): no arguments; the SDK's exit/_exit path ends with this call
+        // Returning success let exit paths fall through into nn::diag::Abort and crash the host; a guest exit ends the process cleanly
+        LOG("svcExitProcess: the guest ended the process");
+        dm_host_shutdown("svcExitProcess");
+        for (;;) pause();   // dm_host_shutdown does not return
     }
     case 0x2C: case 0x2D: {  // MapPhysicalMemory / UnmapPhysicalMemory(addr, size): only allowed inside the alias region (used by the SDK's VammManager)
         uint8_t *a = (uint8_t *)regs[0]; size_t size = regs[1];

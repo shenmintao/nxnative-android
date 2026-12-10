@@ -49,6 +49,7 @@ static const vkfmt_t *vk_fmt(int n) {
     }
 }
 static vkimg_t *vk_tex(const tex_t *t) { return &images[same_image || t==&src?0:1]; }
+static vkimg_t *vk_tex_lossless(const tex_t *t) { return vk_tex(t); }
 static void vk_end_pass(void) {}
 static void vk_watch(const vkimg_t *im,const char *why) {(void)im;(void)why;}
 static VkCommandBuffer vk_cmd(void) {return (VkCommandBuffer)(uintptr_t)1;}

@@ -74,15 +74,20 @@ static void *watchdog_main(void *arg) {
 // An address as text: a guest module offset, a symbol of the host's own library, or library+offset for any other library (with its nearest exported symbol when it has one).
 // The offset is the library's own address, as a disassembler of that file shows it: issue #64's crash in the Adreno driver's shader compiler (libllvm-qgl.so, stripped) printed
 // a bare pc, and the reporter had to find the library and the offset from /proc/<pid>/maps by hand. Also used by the thread dump (hle_thread.c)
-int crash_addr_str(char *b, size_t n, uint64_t a) {
+static int crash_addr_str_ex(char *b, size_t n, uint64_t a, int is_ra) {
     module_t *m = module_of((void *)a); Dl_info di, me;
     if (m) return snprintf(b, n, "%s+%#llx", m->name, a - (uint64_t)m->base);
-    if (!dladdr((void *)a, &di) || !di.dli_fname) return snprintf(b, n, "%#llx", a);
+    // Return addresses point one instruction past the call (bl/blr); for a noreturn call at the end of a function
+    // (die/abort, diag_abort), a lands at +0 of the next symbol in .text, so look up a - 1 for host symbolization.
+    uint64_t lookup = is_ra && a ? a - 1 : a;
+    if (!dladdr((void *)lookup, &di) || !di.dli_fname) return snprintf(b, n, "%#llx", a);
     if (di.dli_sname && dladdr((void *)crash_addr_str, &me) && me.dli_fbase == di.dli_fbase) return snprintf(b, n, "%s+%#lx", di.dli_sname, (unsigned long)(a - (uint64_t)di.dli_saddr));
     const char *f = strrchr(di.dli_fname, '/'); f = f ? f + 1 : di.dli_fname;
     if (di.dli_sname) return snprintf(b, n, "%s+%#lx(%s+%#lx)", f, (unsigned long)(a - (uint64_t)di.dli_fbase), di.dli_sname, (unsigned long)(a - (uint64_t)di.dli_saddr));
     return snprintf(b, n, "%s+%#lx", f, (unsigned long)(a - (uint64_t)di.dli_fbase));
 }
+int crash_addr_str(char *b, size_t n, uint64_t a) { return crash_addr_str_ex(b, n, a, 0); }
+int crash_addr_str_ra(char *b, size_t n, uint64_t a) { return crash_addr_str_ex(b, n, a, 1); }
 // A return address without its pointer authentication code: Android's libraries sign the return addresses they keep on the stack (PAC, in the bits above the virtual
 // address size), so a saved one read raw (0x68c07e50424a5c) resolved to nothing. The address size is taken from where this library is mapped, near the top of the
 // user range (39 bits on the Y700; not from a local: the crash handler runs on an alternate stack from malloc, whose pointers carry a tag byte). Only for return
@@ -103,11 +108,13 @@ void crash_thread_name(unsigned t, char *b, size_t n) {
     pthread_t p = pthread_from_mach_thread_np(t); if (p) pthread_getname_np(p, b, n);
 #endif
 }
+static void crash_off_ex(const char *tag, uint64_t a, int is_ra) {
+    char b[192]; crash_addr_str_ex(b, sizeof b, a, is_ra);
+    fprintf(stderr, " %s%s%s", tag, *tag ? "=" : "", b);
+}
 void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 #define off crash_off
-
-    char b[192]; crash_addr_str(b, sizeof b, a);
-    fprintf(stderr, " %s%s%s", tag, *tag ? "=" : "", b);
+    crash_off_ex(tag, a, 0);
 }
 static int stack_word(uint64_t a, uint64_t *w) { vm_size_t got = 0; return vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)w, &got) == KERN_SUCCESS && got == 8; }
 // 512 words up from a (32 below it): every word that resolves to a module or a library, nearest first; stops at the first unreadable word
@@ -132,7 +139,7 @@ void dm_backtrace(uint64_t fp) {
         uint64_t w[2]; vm_size_t got = 0;
         if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) break;
         uint64_t nfp = w[0], ra = w[1];
-        off("", crash_code_addr(ra));
+        crash_off_ex("", crash_code_addr(ra), 1);
         if (nfp <= fp) break;
         fp = nfp;
     }
@@ -201,7 +208,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     funlockfile(stderr);
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); off("lr", crash_code_addr(DM_UC_SS(uc)->__lr));
+    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); crash_off_ex("lr", crash_code_addr(DM_UC_SS(uc)->__lr), 1);
     { mach_port_t me = mach_thread_self(); char nm[64]; crash_thread_name(me, nm, sizeof nm);
       fprintf(stderr, " sp=%#llx thread %#x '%s'\n", DM_UC_SS(uc)->__sp, (unsigned)me, nm); }
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, DM_UC_SS(uc)->__x[i], i % 6 == 5 ? "\n" : " ");
