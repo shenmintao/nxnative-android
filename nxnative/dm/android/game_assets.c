@@ -95,8 +95,8 @@ int dm_pipeline_keys_seed(AAssetManager *manager, const char *root) {
     int64_t size = AAsset_getLength64(asset);
     if (size > 8 && size <= 64 * 1024 * 1024 && (data = malloc((size_t)size)) &&
         !asset_read(asset, data, (size_t)size)) {
-        uint32_t stride = u32(data + 4);
-        if ((u32(data) == 0x31455050u || u32(data) == 0x32455050u) && stride && stride <= 65536 && !((size - 8) % stride))
+        uint32_t magic = u32(data), stride = u32(data + 4);
+        if ((magic == 0x31455050u || magic == 0x32455050u || magic == 0x33455050u || magic == 0x34455050u) && stride && stride <= 65536 && !((size - 8) % stride))
             result = write_atomic(tmp, path, data, (size_t)size) ? -1 : 1;
     }
     free(data); AAsset_close(asset);

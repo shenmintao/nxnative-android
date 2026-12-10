@@ -28,24 +28,35 @@ class HotSyncTest(unittest.TestCase):
 #include <pthread.h>
 
 static void VKLOG(const char *fmt, ...) { (void)fmt; }
+static void die(const char *fmt, ...) { (void)fmt; abort(); }
 typedef void *VkCommandBuffer;
-typedef struct { uint64_t lo, hi; uint8_t *shadow; int synced; uint64_t stamp, stamp0; const void *span; uint8_t *hot; size_t nhot; } vkpool_t;
-static vkpool_t *g_pool[4];
+enum { VQ_ZC_FLUSH = 1 };
+static struct { struct { unsigned vendorID; } props; } V;
+static int g_zc_flush;
+static int vk_quirk(int q) { return q == VQ_ZC_FLUSH ? g_zc_flush : 0; }
+static int mem_diag_on(void) { return 0; }
+static uint64_t mem_diag_ns(void) { return 0; }
+static void mem_diag_note(unsigned p, uint64_t s, uint64_t b) { (void)p; (void)s; (void)b; }
+static void mem_diag_baselines(const uint64_t c[4], const uint64_t b[4]) { (void)c; (void)b; }
+typedef struct { uint64_t lo, hi; int zero_copy; uint8_t *shadow, *baseline; int flags, synced, baseline_complete; uint64_t stamp, stamp0; const void *span; uint8_t *hot; size_t nhot; } vkpool_t;
+static vkpool_t g_pool[4];
 static int g_npool;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
 static uint64_t g_now_val = 10;
 static int g_dirty_blocks[8];
-static int g_protect_calls, g_release_calls, g_since_calls;
+static int g_protect_calls, g_release_calls, g_since_calls, g_dc_calls;
 
 static uint64_t g_sync_bytes, g_sync_full;
 static uint64_t nvn_dirty_now(void) { return g_now_val; }
 static const void *nvn_dirty_span(const void *a, size_t l) { (void)l; return a; }
 static void nvn_dirty_protect(const void *a, size_t l) { (void)a; (void)l; g_protect_calls++; }
 static void nvn_dirty_release(const void *a, size_t l) { (void)a; (void)l; g_release_calls++; }
+static void pool_cache_sync(vkpool_t *p, int inv, uint64_t lo, uint64_t hi) { (void)p; (void)inv; (void)lo; (void)hi; }
+static void dc_cvac_range(const void *a, size_t l) { (void)a; (void)l; g_dc_calls++; }
 static int nvn_dirty_since_span(const void *span, const void *a, size_t l, uint64_t stamp) {
     (void)span; (void)l; (void)stamp;
     g_since_calls++;
-    uintptr_t off = (uintptr_t)a - g_pool[0]->lo;
+    uintptr_t off = (uintptr_t)a - g_pool[0].lo;
     return g_dirty_blocks[off >> 16] != 0;
 }
 ''' + snippet + r'''
@@ -53,8 +64,9 @@ int main(void) {
     enum { BLK = 64 << 10, NBLK = 3 };
     uint8_t *guest = calloc(NBLK, BLK);
     uint8_t *shadow = calloc(NBLK, BLK);
-    vkpool_t p = {(uint64_t)(uintptr_t)guest, (uint64_t)(uintptr_t)guest + NBLK * BLK, shadow, 1, 5, 4, guest, NULL, 0};
-    g_pool[0] = &p; g_npool = 1;
+    uint8_t *baseline = calloc(NBLK, BLK);
+    g_pool[0] = (vkpool_t){(uint64_t)(uintptr_t)guest, (uint64_t)(uintptr_t)guest + NBLK * BLK, 0, shadow, baseline, 0, 1, 1, 5, 4, guest, NULL, 0};
+    g_npool = 1;
 #ifdef _WIN32
     _putenv_s("DM_VK_HOT_SYNC", "1");
 #else
@@ -65,7 +77,7 @@ int main(void) {
     g_dirty_blocks[0] = 1; g_dirty_blocks[1] = 1; g_dirty_blocks[2] = 0;
     guest[0] = 0x11; guest[BLK] = 0x22;
     vk_pools_sync_(NULL);
-    assert(p.hot && p.hot[0] == 1 && p.hot[1] == 1 && p.hot[2] == 0);
+    assert(g_pool[0].hot && g_pool[0].hot[0] == 1 && g_pool[0].hot[1] == 1 && g_pool[0].hot[2] == 0);
     assert(g_protect_calls == 2 && g_release_calls == 0);
     assert(shadow[0] == 0x11 && shadow[BLK] == 0x22);
 
@@ -74,7 +86,7 @@ int main(void) {
     guest[0] = 0x33;
     g_protect_calls = g_release_calls = g_since_calls = 0;
     vk_pools_sync_(NULL);
-    assert(p.hot[0] >= 2 && p.hot[0] < 130 && p.hot[1] == 0 && p.hot[2] == 0);
+    assert(g_pool[0].hot[0] >= 2 && g_pool[0].hot[0] < 130 && g_pool[0].hot[1] == 0 && g_pool[0].hot[2] == 0);
     assert(g_protect_calls == 0 && g_release_calls == 1);
     assert(shadow[0] == 0x33);
 
@@ -92,15 +104,15 @@ int main(void) {
     for (int s = 0; s < 140; s++) {
         g_protect_calls = 0;
         vk_pools_sync_(NULL);
-        if (g_protect_calls == 1) { probed = 1; assert(p.hot[0] == 1); break; }
+        if (g_protect_calls == 1) { probed = 1; assert(g_pool[0].hot[0] == 1); break; }
     }
     assert(probed);
 
     // Next sync with block 0 cold -> demotes back to 0!
     vk_pools_sync_(NULL);
-    assert(p.hot[0] == 0);
+    assert(g_pool[0].hot[0] == 0);
 
-    free(p.hot); free(guest); free(shadow);
+    free(g_pool[0].hot); free(guest); free(shadow); free(baseline);
     return 0;
 }
 '''
@@ -109,7 +121,7 @@ int main(void) {
             c = folder / 'test.c'
             exe = folder / 'test.exe'
             c.write_text(code, encoding='utf8')
-            r = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', str(c), '-o', str(exe)],
+            r = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-misleading-indentation', str(c), '-o', str(exe)],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True)

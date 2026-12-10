@@ -21,19 +21,12 @@ uint64_t dm_input_samples(void);   // Cumulative number of times the game has sa
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 void dm_pad_set_player(int player, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   // player 0..DM_PLAYERS-1 (player 1..8)
 void dm_pad_players(uint32_t mask);   // bit p: player p + 1 has a controller; player 1 always counts as connected (the keyboard, the touch gamepad, DM_KEYS)
-// Live controller motion (hle_hid.c, motion_fusion.h): player 0..DM_PLAYERS-1's gyro and accelerometer as GameController reports them, acceleration in G (gravity direction,
-// (0, 0, -1) face up) and rotation rate in rad/s, in Apple's controller frame. While samples keep coming the player's six-axis sensor follows the controller; dm_motion_clear stops it
-void dm_motion_set(int player, const float acc[3], const float rot[3]);
-void dm_motion_set_switch(int player, const float acc[3], const float rot[3]);   // player 0 only: the phone's own sensors in the Switch frame, kept separate; DM_MOTION_AXES does not apply
-void dm_motion_clear(int player);   // clears GameController motion; another fresh source can take over
-// Passive controller HID, already in the Switch frame (G, rad/s). sample_ns is the sample's host now_ns() time, not the packet's arrival; stale / reordered samples are ignored.
-// Kept separate from GameController and the phone; used while GameController supplies no fresh motion for that player. DM_MOTION_AXES / ACC_SIGN apply only to GameController.
-void dm_motion_set_hid(int player, const float acc[3], const float rot[3], uint64_t sample_ns);
-void dm_motion_clear_hid(int player);
-// Timestamped phone/tablet samples use the host monotonic clock, not Android BOOTTIME.
-void dm_motion_set_switch_at(int player, const float acc[3], const float rot[3], uint64_t sample_ns);
-void dm_motion_clear_switch(void);
 uint32_t dm_player_npad(int player);  // the npad id the game reads player p + 1 on: Handheld (0x20) or No1 (0) for player 1, No n (id n - 1) for player n
+int dm_player_seen_as(int player);    // the player the game sees player p + 1's controller as: 0 (player 1, also every player of a one-player game), p, or -1 when it is not used
+// The device's motion as player 1's six-axis sensor (hle_hid.c), in the Switch controller's frame: x right, y away from the player (the screen's top edge), z out of the screen.
+// acc: gravity's direction in G (lying flat face up: 0, 0, -1, the opposite sign of Android's accelerometer); gyro: angular velocity in revolutions / s, counter-clockwise
+// positive (right-hand rule, as Android's gyroscope); t_ns: the sample's time (any monotonic clock, for the integration). A front end that never calls it keeps the sensor at rest
+void dm_motion_set(const float acc[3], const float gyro[3], int64_t t_ns);
 
 // Optional diagnostic DM_HID_RECEIPT_LOG=<writable JSONL path>: received samples of real GetNpadState returns.
 // Fields read_start_ns/time_ns use the same host now_ns(); the front-end publish window must use the same helper, and a read interval that spans a publish must not be force-matched.

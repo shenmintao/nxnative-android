@@ -31,8 +31,8 @@ class NonWritableStorage(unittest.TestCase):
         code = (ROOT / 'tests/native/spv_nonwritable.c').read_text(encoding='utf8')
         code = code.replace('/* SHADER TYPES */', types)
         code = code.replace('/* SHADER FUNCTIONS */', '\n'.join(function(source, f) for f in (
-            'static void shader_nonwritable(', 'vkshader_t *vk_shader(', 'static int shader_depth_clip(', 'static VkShaderModule alt_module(',
-            'static void shader_variant_add(', 'static VkShaderModule shader_module(')))
+            'static void shader_nonwritable(', 'static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {', 'static int shader_depth_clip(', 'static VkShaderModule alt_module(',
+            'static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi, uint32_t colors, int clip) {')) + '\nvkshader_t *vk_shader(uint64_t key, int stage) { return vk_shader_q(key, stage, 0); }\n')
         core = (android / 'gfx_vk_core.c').read_text(encoding='utf8')
         self.assertIn('V.vertex_stores = en.vertexPipelineStoresAndAtomics;', core)
         with tempfile.TemporaryDirectory(prefix='nonwritable-') as temp:

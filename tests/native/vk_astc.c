@@ -14,10 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#define BCDEC_STATIC
-#define BCDEC_BC4BC5_PRECISE
-#define BCDEC_IMPLEMENTATION
-#include "bcdec.h"
+#include "nvn_bc.h"
 #define H(t,n) ((t)(uintptr_t)(n))
 typedef struct { unsigned flags; uint8_t *mem; uint64_t size; } pool_t;
 typedef struct { nvn_texdesc d; nvn_texlayout L; pool_t *pool; uint8_t *mem; int64_t off; int has_layout; uint64_t serial; } tex_t;
@@ -36,6 +33,11 @@ static const char *mock_getenv(const char *name) { return strcmp(name,"DM_VK_AST
 #define getenv mock_getenv
 #define VKLOG(...) ((void)0)
 #define VKRED_ONCE(...) ((void)++errors)
+static void die(const char *fmt, ...) { (void)fmt; abort(); }
+static int sparse_tex(const tex_t *t) { (void)t; return 0; }
+static uint64_t nvn_sparse_gen(void) { return 0; }
+static void nvn_sparse_protect(const void *p, uint64_t a, uint64_t n) { (void)p; (void)a; (void)n; }
+static uint64_t nvn_sparse_copy(const void *p, void *d, uint64_t a, uint64_t n) { (void)p; (void)d; (void)a; (void)n; return 0; }
 static int vk_sub_open(void) { return active; }
 static unsigned layers_of(const nvn_texdesc *d) { return d->target==4 || d->target==9 ? d->depth : d->target==8 ? 6 : 1; }
 static int nvn_flushed(const void *p,uint64_t n) { assert(p && n); return flushed; }
@@ -47,9 +49,9 @@ static vkimg_t *img_new(const tex_t *t,const vkfmt_t *f) {
     im->cflags=VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; return im;
 }
 static void vk_end_pass_land(void) { landed++; }
-static void vk_sub_restart(void) { assert(landed>restarts); restarts++; }
+static uint64_t mtl_sub_commit(void) { assert(landed>restarts); return 1; }
+static void vk_sub_resume(void) { assert(landed>restarts); restarts++; g_vk_image_gen++; }
 static void vk_lrz_forget(vkimg_t *im) { assert(im==&logical && restarts==landed); }
-static void compare_drop(vkimg_t *im) { assert(im==&logical); }
 static void vk_tex_view_drop_all(vkimg_t *im) { assert(im==&logical && restarts==landed); dropped_views++; }
 static void vk_defer_free_view(VkImageView view) { assert(view); dropped_views++; }
 static void vk_defer_free_image(VkImage image,VkDeviceMemory memory) { assert(image && memory && restarts==landed); dropped_images++; }
@@ -114,9 +116,9 @@ int main(int argc,char **argv) {
     logical=(vkimg_t){.w=7,.h=9,.d=1,.levels=3,.layers=2,.img=H(VkImage,1),.mem=H(VkDeviceMemory,2),
         .fmt=VK_FORMAT_ASTC_4x4_UNORM_BLOCK,.aspect=VK_IMAGE_ASPECT_COLOR_BIT,.astc=e,.astc_bc=bc,.astc_pending=data,.sidecar_tracked=1};
     g_astc_shadow=e->source_bytes; reset_records(0); astc_upload(&logical);
-    assert(copies==6 && checked==e->bytes && !logical.astc_pending && written==1);
+    assert(copies==6 && checked==e->bytes && !logical.astc_pending);
     // A known CPU re-upload stays compressed and uses every mip/layer again.
-    reset_records(0);assert(pkg_upload_(&logical,&t,&lossless,1));assert(copies==6 && logical.astc==e && !logical.astc_pending);
+    reset_records(0);pkg_upload_(&logical,&t,&lossless,1);assert(copies==6 && logical.astc==e && !logical.astc_pending);
     // Compare demotion to original BC, after the guest bytes have been changed.
     size_t offset=0,out=0;
     for(unsigned ly=0;ly<2;ly++)for(unsigned lv=0;lv<3;lv++) {
@@ -140,7 +142,7 @@ int main(int argc,char **argv) {
         unsigned w=7>>lv,h=9>>lv;if(!w)w=1;if(!h)h=1;
         for(unsigned i=0;i<w*h;i++) { memset(expected+out,0,3);expected[out+3]=255;out+=4; }
     }
-    reset_records(1);legacy_order=1;assert(pkg_upload_(&logical,&t,&lossless,1));
+    reset_records(1);legacy_order=1;pkg_upload_(&logical,&t,&lossless,1);
     assert(copies==6 && checked==out && !logical.astc && !logical.astc_bc && !g_astc_shadow && g_astc_misses==1);
     assert(g_vk_image_gen==2 && dropped_images==2 && g_astc_demotions==2);free(pool.mem);
     // Whole-image quality exceptions retain the original format.

@@ -19,7 +19,7 @@ aaudio_result_t AAudio_createStreamBuilder(AAudioStreamBuilder **b){assert(!in_c
 #define SETTER(name,field) void AAudioStreamBuilder_set##name(AAudioStreamBuilder*b,int32_t v){assert(!in_callback);b->field=v;}
 SETTER(SampleRate,rate) SETTER(ChannelCount,channels) SETTER(Format,format) SETTER(FramesPerDataCallback,frames)
 #define IGNORE(name) void AAudioStreamBuilder_set##name(AAudioStreamBuilder*b,int32_t v){(void)b;(void)v;assert(!in_callback);}
-IGNORE(Direction) IGNORE(PerformanceMode) IGNORE(SharingMode) IGNORE(Usage) IGNORE(ContentType)
+IGNORE(Direction) IGNORE(PerformanceMode) IGNORE(SharingMode) IGNORE(Usage) IGNORE(ContentType) IGNORE(DeviceId)
 void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder*b,AAudioStream_dataCallback f,void*u){b->data=f;b->ud=u;}
 void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder*b,AAudioStream_errorCallback f,void*u){b->error=f;b->ed=u;}
 aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder*b,AAudioStream**s){

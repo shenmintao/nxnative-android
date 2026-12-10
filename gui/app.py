@@ -5,13 +5,13 @@
 #   Games  the game profiles (porter profiles --all)
 #   Saves  a ported game's save between the device and the PC (porter saves): the save folders on the device, a fresh export to a folder here, an import of a
 #          folder or .zip (a console's save, or an export)
-import os, subprocess, sys, time
+import html, os, subprocess, sys, time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QStyle, QTableWidget, QTableWidgetItem,
+                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter, QStyle, QTableWidget, QTableWidgetItem,
                                QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from porter import config
@@ -19,6 +19,7 @@ from gui.runner import Porter, call_json
 
 LANGUAGES = [('', 'English (default)'), ('ja', 'Japanese'), ('fr', 'French'), ('de', 'German'), ('it', 'Italian'), ('es', 'Spanish'), ('nl', 'Dutch'), ('pt', 'Portuguese'),
              ('ru', 'Russian'), ('ko', 'Korean'), ('zh-Hans', 'Chinese (Simplified)'), ('zh-Hant', 'Chinese (Traditional)')]
+MOD_SEP = ' | '   # between the Mods field's paths (a path may hold ';' or ':')
 STATUS_COLOUR = {'playable': '#2e7d32', 'wip': '#ef6c00', 'boots': '#ef6c00', 'experimental': '#ef6c00', 'ios only': '#757575'}
 
 
@@ -32,15 +33,16 @@ def size(b):
     return f'{b} B'
 
 
-def path_row(edit, pick):   # a line edit with a Browse button
-    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0)
+def path_row(edit, pick, pick2=None, label2=None):   # a line edit with a Browse button (a second, pick2: the game folder takes a folder or one dump file)
+    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setAlignment(Qt.AlignTop)
     b = QPushButton('Browse…'); b.clicked.connect(pick)
     h.addWidget(edit, 1); h.addWidget(b)
+    if pick2: b2 = QPushButton(label2); b2.clicked.connect(pick2); h.addWidget(b2)
     return w
 
 
 def with_info(field, tip):   # a field with the style's information icon after it, which shows tip on hover (the field shows it too)
-    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0)
+    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setAlignment(Qt.AlignTop)
     i = QLabel(); i.setPixmap(QApplication.style().standardIcon(QStyle.SP_MessageBoxInformation).pixmap(16, 16)); i.setCursor(Qt.WhatsThisCursor)
     i.setToolTip(tip); field.setToolTip(tip)
     h.addWidget(field); h.addWidget(i); h.addStretch(1)
@@ -48,6 +50,25 @@ def with_info(field, tip):   # a field with the style's information icon after i
 
 
 # ---------------- Port ----------------
+class FitScroll(QScrollArea):
+    """A scroll area as tall as its rows: it never takes more height than they need (the log below gets the rest) and scrolls only when the window is too short for them"""
+    def fit(self):
+        if w := self.widget(): self.setMaximumHeight(w.sizeHint().height() + 2 * self.frameWidth()); self.updateGeometry()
+
+    def sizeHint(self):
+        s, w = super().sizeHint(), self.widget()
+        return QSize(s.width(), w.sizeHint().height() + 2 * self.frameWidth()) if w else s
+
+
+def sd_warning():   # right of the Port tab's "Game data on the SD card" box
+    w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(4)
+    i = QLabel(); i.setPixmap(QApplication.style().standardIcon(QStyle.SP_MessageBoxWarning).pixmap(16, 16))
+    t = QLabel('<b>Slow</b> to install and uninstall'); t.setTextFormat(Qt.RichText)
+    w.setToolTip('Installing writes many GB to the SD card and uninstalling deletes them again; internal storage is much faster.')
+    h.addWidget(i); h.addWidget(t); w.setVisible(False)
+    return w
+
+
 class PortTab(QWidget):
     def __init__(self, win):
         super().__init__()
@@ -55,20 +76,19 @@ class PortTab(QWidget):
         self.porter = Porter(self); self.porter.event.connect(self.on_event); self.porter.finished.connect(self.on_finished)
         v = QVBoxLayout(self)
 
-        self.folder = QLineEdit(); self.folder.setPlaceholderText('an NSP / XCI / NSZ / XCZ file, or the game folder (base game, update, DLC)')
+        self.folder = QLineEdit(); self.folder.setPlaceholderText("the game's folder, or one dump file (a merged NSP / XCI carries the base game, update and DLC)")
         self.folder.editingFinished.connect(self.inspect)
         g = QGroupBox('Game'); gl = QVBoxLayout(g)
-        gl.addWidget(path_row(self.folder, self.pick_folder))
-        import_file = QPushButton('Import NSP / XCI…'); import_file.clicked.connect(self.pick_file)
-        gl.addWidget(import_file)
+        gl.addWidget(path_row(self.folder, self.pick_folder, self.pick_dump, 'File…'))
         self.card = QLabel('Choose a game folder.'); self.card.setWordWrap(True); self.card.setTextFormat(Qt.RichText); self.card.setMinimumHeight(60)
         gl.addWidget(self.card)
         v.addWidget(g)
 
-        o = QGroupBox('Options'); f = QFormLayout(o)
+        o = QGroupBox('Options'); inner = QWidget(); f = QFormLayout(inner)   # the title stays put; only the rows scroll
         self.app_name = QLineEdit(); self.app_name.setPlaceholderText('the game\'s name')
         self.language = QComboBox()
         for code, name in LANGUAGES: self.language.addItem(name, code)
+        self.language.addItem('Follow Android system language', 'system')
         self.out = QLineEdit(); self.out.setPlaceholderText('the game folder')
         self.data_mode = QComboBox()
         self.data_mode.addItem('Single APK (prepares game data on first launch)', 'embedded')
@@ -83,11 +103,38 @@ class PortTab(QWidget):
         refresh = QPushButton('Refresh'); refresh.clicked.connect(self.refresh_devices)
         dev = QWidget(); dh = QHBoxLayout(dev); dh.setContentsMargins(0, 0, 0, 0); dh.addWidget(self.install); dh.addWidget(self.device, 1); dh.addWidget(refresh)
         self.replace_signer = QCheckBox('Replace an app of the same package signed with another key (uninstalls it first: its saves are deleted)')
+        self.romfs_at = QLineEdit(); self.romfs_at.setPlaceholderText('as the device has it (an earlier install\'s folder, else the app\'s files folder)')   # porter install --romfs-at
+        romfs_tip = ('A folder on the device that already holds this game version\'s RomFS (a dump an emulator reads, e.g. /sdcard/<dump>/romfs),\n'
+                     'which the app then reads instead of a copy in its own files folder (7 to 18 GB less). The installer checks the folder and gives the app All files access.\n'
+                     'Empty: as the device has it (an SD install\'s card folder too). "app": the RomFS back in the app\'s files folder (from the SD card too). Install only: the port itself does not change.')
+        self.romfs_push = QCheckBox('Push the game\'s RomFS into that folder (an empty folder, or one of this game: files are added, never deleted)')   # porter install --romfs-push
+        self.romfs_sd = QCheckBox('Game data on the SD card (the app itself stays in internal storage; the bulky RomFS is stored on the SD card)')   # porter install --romfs-at sd
+        self.romfs_sd_warn = sd_warning()   # shown while the SD checkbox is on
+        self.romfs_sd.toggled.connect(lambda on: (self.romfs_at.setEnabled(not on), self.romfs_push.setEnabled(not on), self.romfs_sd_warn.setVisible(on)))
+        romfs = with_info(self.romfs_at, romfs_tip); romfs.layout().setStretch(0, 1)
         self.package = QLineEdit(); self.package.setPlaceholderText('the profile\'s package')   # porter port --package: a test install beside the player's other build
         self.package.setToolTip('Install under another package than the profile\'s (org.nx2a.<game>.test), beside your other build of the game.\n'
                                 'An app of another package has its own saves.')
         self.fps60 = QCheckBox('60 fps (the profile\'s own frame-rate cap, else the community\'s FPSLocker-Warehouse config of the game\'s build, fetched from GitHub)')
         self.touch = QCheckBox('Touch game: start with the on-screen gamepad hidden, so every touch but the menu button\'s goes to the game (the pause menu shows it again)')   # porter port --touch
+        self.no_menu_button = QCheckBox('No menu button: hide the on-screen menu button; the Back gesture or key, or a controller\'s Home/Menu key, opens the menu (port again to show it)')   # porter port --no-menu-button
+        self.driver = QLineEdit(); self.driver.setPlaceholderText('the device\'s own')   # porter port --vulkan-driver
+        self.driver.setToolTip('A Vulkan driver library (.so) to pack in the APK and use instead of the device\'s own,\n'
+                               'such as Mesa\'s Turnip for Adreno GPUs. Empty: the device\'s driver.\n'
+                               'If the library does not load on the device, the app uses the device\'s driver.')
+        self.shared_font = QLineEdit(); self.shared_font.setPlaceholderText('the device\'s Roboto')   # porter port --shared-font
+        self.shared_font.setToolTip('A TrueType font (.ttf) to pack as the system font the game asks for.\n'
+                                    'One with CJK characters shows the Chinese and Korean text of a game that draws it with the system font.')
+        self.mods = QLineEdit(); self.mods.setPlaceholderText('none')   # porter port --mod, once per mod (MOD_SEP between them here)
+        self.mods.setToolTip('Your own mods to build in, separated by "' + MOD_SEP.strip() + '": a folder or .zip as emulators read them\n'
+                             '(exefs/<build ID>.ips or .pchtxt code patches, a romfs folder; Atmosphère\'s atmosphere/ layout too) or one .ips / .pchtxt file.\n'
+                             'Code patches need a port again to change; a file two mods change comes from the first.\n'
+                             'A .zip that holds several mods: add "::<folder>" after it to pick one.')
+        self.aspect = QComboBox(); self.aspect.setEditable(True); self.aspect.setMaximumWidth(160)   # porter port --aspect
+        for text, value in (('the game\'s own', ''), ('21:9', '21:9'), ('32:9', '32:9')): self.aspect.addItem(text, value)
+        aspect = with_info(self.aspect, 'The picture\'s aspect for a mod that makes the game draw a wider scene into its 16:9 frame (an ultrawide mod: 21:9).\n'
+                                        'The pause menu\'s Display Fit and Fill keep it; Stretch fills the screen. Type W:H for another.')
+        self.mt_replay = QCheckBox('Multithread replay: record the game\'s Vulkan commands on a thread of their own (faster in busy scenes; port again to turn it off)')   # porter port --mt-replay
         self.debug = QCheckBox('Development build (debuggable, debug information, DM_CTL key presses)')
         self.fps60 = QCheckBox('Target 60 FPS (when a matching frame-rate configuration is available)')
         self.fps60.setToolTip('Uses the game profile or a matching FPSLocker configuration. Actual speed depends on the device and scene.')
@@ -106,8 +153,16 @@ class PortTab(QWidget):
         f.addRow('Game data', self.data_mode)
         f.addRow('Target GPU', self.target_gpu)
         f.addRow('Output folder', path_row(self.out, self.pick_out)); f.addRow('Device', dev); f.addRow('', self.replace_signer)
+        f.addRow('RomFS on the device', romfs); f.addRow('', self.romfs_push); sd_row = QWidget(); sr = QHBoxLayout(sd_row); sr.setContentsMargins(0, 0, 0, 0); sr.addWidget(self.romfs_sd); sr.addWidget(self.romfs_sd_warn); sr.addStretch(1)
+        f.addRow('', sd_row)
         f.addRow('Package', self.package); f.addRow('versionCode offset', self.vercode); f.addRow('Extra address space', headroom)
-        f.addRow('', self.fps60); f.addRow('', self.touch); f.addRow('', self.debug); f.addRow('', self.experimental)
+        f.addRow('Vulkan driver', path_row(self.driver, self.pick_driver))
+        f.addRow('System font', path_row(self.shared_font, self.pick_shared_font))
+        f.addRow('Mods', path_row(self.mods, self.pick_mod_file, self.pick_mod_folder, 'Folder…')); f.addRow('Picture aspect', aspect)
+        f.addRow('', self.fps60); f.addRow('', self.touch); f.addRow('', self.no_menu_button); f.addRow('', self.mt_replay); f.addRow('', self.debug); f.addRow('', self.experimental)
+        scroll = FitScroll(); scroll.setWidgetResizable(True); scroll.setFrameShape(QFrame.NoFrame); scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMinimumHeight(120); scroll.setWidget(inner); scroll.fit()   # the options scroll only when the window is too short for them, so the tab fits a 1080p screen
+        ol = QVBoxLayout(o); ol.setContentsMargins(0, 0, 0, 0); ol.addWidget(scroll)
         v.addWidget(o)
 
         bar = QHBoxLayout()
@@ -144,6 +199,28 @@ class PortTab(QWidget):
         d = QFileDialog.getExistingDirectory(self, 'Game folder', self.folder.text() or str(Path.home()))
         if d: self.folder.setText(d); self.inspect()
 
+    def pick_dump(self):
+        p = QFileDialog.getOpenFileName(self, 'Game dump (a merged NSP / XCI carries the base game, update and DLC)', self.folder.text() or str(Path.home()),
+                                        'Game dumps (*.nsp *.xci *.nsz *.xcz)')[0]
+        if p: self.folder.setText(p); self.inspect()
+
+    def pick_driver(self):
+        p = QFileDialog.getOpenFileName(self, 'Vulkan driver', self.driver.text() or str(Path.home()), 'Vulkan driver (*.so)')[0]
+        if p: self.driver.setText(p)
+
+    def pick_shared_font(self):
+        p = QFileDialog.getOpenFileName(self, 'System font', self.shared_font.text() or str(Path.home()), 'TrueType font (*.ttf)')[0]
+        if p: self.shared_font.setText(p)
+
+    def add_mod(self, p):
+        if p: self.mods.setText(MOD_SEP.join(filter(None, [self.mods.text().strip(), p])))
+
+    def pick_mod_file(self):
+        self.add_mod(QFileDialog.getOpenFileName(self, 'Mod', str(Path.home()), 'Mods (*.zip *.ips *.pchtxt)')[0])
+
+    def pick_mod_folder(self):
+        self.add_mod(QFileDialog.getExistingDirectory(self, 'Mod folder', str(Path.home())))
+
     def pick_out(self):
         d = QFileDialog.getExistingDirectory(self, 'Output folder', self.out.text() or self.folder.text() or str(Path.home()))
         if d: self.out.setText(d)
@@ -152,14 +229,17 @@ class PortTab(QWidget):
         d = self.folder.text().strip()
         self.info = None; self.port_btn.setEnabled(False)
         if not d: return
-        if not Path(d).exists(): self.card.setText(f'<span style="color:#c62828">No such game file or folder: {d}</span>'); return
+        if not Path(d).is_dir() and not Path(d).is_file(): self.card.setText(f'<span style="color:#c62828">Not a folder or dump file: {d}</span>'); return
         self.card.setText('Reading the game folder…')
-        call_json(self, ['inspect', d, '--json'], self.on_inspect)
+        def failed(message, code): self.on_inspect({'error': 'Could not inspect the game folder:\n' + message}, code)
+        call_json(self, ['inspect', d, '--json'], self.on_inspect, failed=failed)
 
     def on_inspect(self, info, code):
         err = info
         self.info = info = None if info and info.get('error') else info
-        if not info: self.card.setText('<span style="color:#c62828">' + ((err or {}).get('error') or 'No game found in this folder (an NSP, XCI, NSZ or XCZ with a title ID).') + '</span>'); return
+        if not info:
+            message = (err or {}).get('error') or 'No game found in this folder (an NSP, XCI, NSZ or XCZ with a title ID).'
+            self.card.setText('<span style="color:#c62828">' + html.escape(message).replace('\n', '<br>') + '</span>'); return
         a = info.get('android') or {}
         st = a.get('status', 'ios only' if info.get('profile') else 'not supported')
         col = STATUS_COLOUR.get(st, '#c62828')
@@ -204,11 +284,19 @@ class PortTab(QWidget):
         if self.install.isChecked():
             args.append('--install')
             if self.replace_signer.isChecked(): args.append('--replace-signer')
+            args += self.romfs_args()
         if self.package.text().strip(): args += ['--package', self.package.text().strip()]
         if self.vercode.value(): args += ['--vercode-offset', str(self.vercode.value())]
         if self.headroom.value() >= 0: args += ['--alias-headroom', str(self.headroom.value())]
         if self.fps60.isChecked(): args.append('--fps60')
         if self.touch.isChecked(): args.append('--touch')
+        if self.no_menu_button.isChecked(): args.append('--no-menu-button')
+        if self.mt_replay.isChecked(): args.append('--mt-replay')
+        if self.driver.text().strip(): args += ['--vulkan-driver', self.driver.text().strip()]
+        if self.shared_font.text().strip(): args += ['--shared-font', self.shared_font.text().strip()]
+        for m in filter(None, (x.strip() for x in self.mods.text().split(MOD_SEP.strip()))): args += ['--mod', m]
+        aspect = self.aspect.currentData() if self.aspect.currentText() == self.aspect.itemText(self.aspect.currentIndex()) else self.aspect.currentText().strip()
+        if aspect: args += ['--aspect', aspect]
         if self.debug.isChecked(): args.append('--debug')
         if self.fps60.isChecked(): args.append('--fps60')
         if self.experimental.isChecked() and not self.info.get('supported'): args.append('--experimental')
@@ -220,7 +308,11 @@ class PortTab(QWidget):
         args += ['--progress', 'json']
         if self.device.currentData(): args += ['--device', self.device.currentData()]
         if self.replace_signer.isChecked(): args.append('--replace-signer')
-        self.run(args)
+        self.run(args + self.romfs_args())
+
+    def romfs_args(self):   # porter install --romfs-at / --romfs-push (porter/install.py)
+        if self.romfs_sd.isChecked(): return ['--romfs-at', 'sd']
+        return (['--romfs-at', self.romfs_at.text().strip()] if self.romfs_at.text().strip() else []) + (['--romfs-push'] if self.romfs_push.isChecked() else [])   # empty: as the device has it (an SD install's card folder too); "app" brings the RomFS back from the card
 
     def run(self, args):
         self.stages.clear(); self.items = {}; self.log.clear(); self.prog.setValue(0); self.step.setText('starting…')
@@ -499,7 +591,7 @@ class SavesTab(QWidget):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('nxnative-android · nx2android runtime'); self.resize(980, 820)
+        self.setWindowTitle('nx2android'); self.resize(997, 820)
         self.tabs = QTabWidget()
         self.port = PortTab(self); self.setup = SetupTab(self); self.games = GamesTab(); self.saves = SavesTab()
         self.tabs.addTab(self.port, 'Port'); self.tabs.addTab(self.setup, 'Setup'); self.tabs.addTab(self.games, 'Games'); self.tabs.addTab(self.saves, 'Saves')

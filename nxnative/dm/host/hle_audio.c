@@ -27,7 +27,7 @@ typedef struct {
     gbuf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side
     uint64_t pos;                      // Bytes already played of the current block
     AudioUnit au;
-    int backend;                       // BK_*: the running consumer. Start, Stop and the background suspend change it only under g_aos_lock and act on it rather than re-deriving it from state and g_suspended
+    _Atomic int backend;               // BK_*: lifecycle writes hold g_aos_lock; device callbacks and the silent sink read it without that lock
     pthread_t null_th; _Atomic int null_run;
     _Atomic int pulling;               // a consumer is in pull() (exclusive_pull)
     dispatch_semaphore_t notify_sem;
@@ -76,8 +76,11 @@ static void *event_notify(void *p) {
     aout *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // the game's audio thread waits on the release event it signals
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
-        if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
-            hle_signal_system_event(a->event);
+        // Only while the game's event is bound: Webbed (GameMaker, main+0xac8bf4) opens its output with a local event and destroys it at once, then polls. The service holds its
+        // own end on the console, so the destroyed event is simply never waited on; binding it again here (off a guest thread) aborted. Forgotten once gone: its address is stack
+        void *ev = a->event;
+        if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && ev && !hle_signal_bound_system_event(ev))
+            a->event = NULL;
         atomic_store_explicit(&a->notify_armed, 0, memory_order_release);
         if (!atomic_load_explicit(&a->notify_run, memory_order_acquire)) break;
         if (atomic_load_explicit(&a->notify_pending, memory_order_acquire) &&
@@ -223,10 +226,13 @@ static void au_open(aout *a) {
 static void *null_sink(void *p) {
     aout *a = p; uint8_t scratch[RATE / 200 * 2 * 8]; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);   // paces the game's audio in real time
     uint64_t bytes = (uint64_t)RATE / 200 * 2 * a->ch, t = now_ns();
+    // In the Android app's background (hle_thread.c dm_thread_background) it wakes every 50 ms and takes ten 5 ms blocks: the same pace, a tenth of the wake-ups
+    //   (behind Pokopia on the Thor the 5 ms loop was about 1% of a core, where Android ends a cached app over 2%)
     while (atomic_load_explicit(&a->null_run, memory_order_acquire)) {
-        t += 5000000; uint64_t now = now_ns();
+        int k = dm_thread_in_background() ? 10 : 1;
+        t += 5000000ull * (uint64_t)k; uint64_t now = now_ns();
         if (t > now) usleep((useconds_t)((t - now) / 1000)); else if (now - t > 100000000) t = now;
-        if (pull_begin(a)) { pull(a, scratch, bytes); pull_end(a); }
+        for (int i = 0; i < k; i++) if (pull_begin(a)) { pull(a, scratch, bytes); pull_end(a); }
     }
     return NULL;
 }
@@ -253,6 +259,20 @@ static void au_go(aout *a, uint64_t now) {
     else if (a->retry_ms < 8000) a->retry_ms *= 2;
     a->retry_at = now + (uint64_t)a->retry_ms * 1000000;
 }
+#ifdef __ANDROID__
+void dm_aaudio_set_device(int32_t id);
+int dm_aaudio_route_stale(AudioUnit u);
+void dm_audio_route_device(int32_t id) {
+    pthread_mutex_lock(&g_aos_lock);
+    dm_aaudio_set_device(id);
+    for (int i = 0; i < AOMAX; i++) {
+        aout *a = g_aos[i];
+        if (!a || a->backend != BK_AU || !a->au) continue;
+        AudioOutputUnitStop(a->au); a->backend = BK_NONE; au_go(a, now_ns());
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+}
+#endif
 // Watchdog (real output only): an AudioUnit that is started while the app is in focus must keep calling back. iOS stops calling back without telling the AudioUnit when another audio session takes over
 // (Siri, an alarm, a call) or the media services reset; the output's buffers were then never released, and a game whose audio thread waits for them (Wwise's poll-only output, FMOD) stayed silent for good.
 // After 200 ms without a callback the silent sink takes over (the game's audio keeps its real-time pace) and the AudioUnit is retried after 1, 2, 4, 8 s. A late wake-up of the watchdog itself (the whole process was stopped) only restarts the count.
@@ -288,6 +308,11 @@ static void *au_watchdog(void *p) {
         uint64_t t = now_ns(), gap = t - last; last = t;
         for (int i = 0; i < AOMAX; i++) {
             aout *a = g_aos[i]; if (!a || !a->au) continue;
+#ifdef __ANDROID__
+            if (!g_suspended && a->backend == BK_AU && dm_aaudio_route_stale(a->au)) {
+                AudioOutputUnitStop(a->au); a->backend = BK_NONE; au_go(a, t);
+            }
+#endif
             uint64_t n = atomic_load_explicit(&a->cb_n, memory_order_relaxed);
             if (a->backend != BK_AU || g_suspended || gap > 4ull * WD_TICK_MS * 1000000 || n != a->wd_n) {
                 if (a->backend == BK_AU && n != a->wd_n) a->retry_ms = 0;   // callbacks seen: a later stall starts the back-off from 1 s again
@@ -323,7 +348,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     if (rate && rate != RATE) die("AudioOut sample rate %d not supported (48 kHz only)", rate);
     aout *a = calloc(1, sizeof *a);
     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch;
-    atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
+    atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u); atomic_init(&a->backend, BK_NONE);
     atomic_init(&a->q_head, 0); atomic_init(&a->q_tail, 0);
     atomic_init(&a->rel_head, 0); atomic_init(&a->rel_tail, 0);
     atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 1);
@@ -348,6 +373,10 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
 }
 HLE_FORCE("_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventEPKcRKNS0_17AudioOutParameterE", "connect to the audout service; host AudioUnit / silent sink",
           Result, h_au_Open, void *g, void *ev, const char *name, const uint8_t *param) { return au_open_at(g, ev, name, param, __builtin_return_address(0)); }
+// The named overload without an event (Webbed, GameMaker runner, SDK 12): as OpenAudioOut, no release event bound (the game polls GetReleasedAudioOutBuffer). Left to the SDK it
+// connected to audout:u itself (CreateAudioOutManagerByHipc), which the host does not serve: an abort at the first sound
+HLE_FORCE("_ZN2nn5audio12OpenAudioOutEPNS0_8AudioOutEPKcRKNS0_17AudioOutParameterE", "connect to the audout service (named device, no event); same as OpenAudioOut",
+          Result, h_au_OpenNamed0, void *g, const char *name, const uint8_t *param) { return au_open_at(g, NULL, name, param, __builtin_return_address(0)); }
 // The two default-device overloads (Engage, SDK 12): as OpenAudioOut with the default device name; the overload without an event binds no release event (the game polls GetReleasedAudioOutBuffer)
 HLE_FORCE("_ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutEPNS_2os11SystemEventERKNS0_17AudioOutParameterE", "connect to the audout service (default device); same as OpenAudioOut",
           Result, h_au_OpenDef, void *g, void *ev, const uint8_t *param) { return au_open_at(g, ev, NULL, param, __builtin_return_address(0)); }
@@ -372,6 +401,24 @@ static void au_stop_at(void *g, void *lr) {   // lr NULL: the stop inside Close,
     int was = atomic_exchange_explicit(&a->state, STATE_STOPPED, memory_order_acq_rel);
     if (lr) au_note(a, was == STATE_STARTED ? "Stop" : "Stop (already stopped)", lr);
     backend_stop(a);   // the AudioUnit, or the silent sink (including one that took over during suspension)
+    if (was == STATE_STARTED) {
+        // FMOD joins its output thread after Stop; that thread can be waiting on the release event (#458).
+        // Take over the consumer slot while returning its partial buffer and every pending buffer.
+        while (!pull_begin(a)) sched_yield();
+        pthread_mutex_lock(&a->m);
+        uint32_t head = atomic_load_explicit(&a->q_head, memory_order_relaxed);
+        uint32_t tail = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
+        uint32_t released = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
+        for (uint32_t i = head; i != tail; i++)
+            a->rel[released++ & (RELMAX - 1)] = a->q[i & (QMAX - 1)].b;
+        a->pos = 0;
+        atomic_store_explicit(&a->q_head, tail, memory_order_release);
+        atomic_store_explicit(&a->rel_tail, released, memory_order_release);
+        pthread_mutex_unlock(&a->m);
+        pull_end(a);
+        if (a->event) notify_release(a);   // Also wake a waiter on an empty started output.
+        if (head != tail && a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
+    }
     pthread_mutex_unlock(&g_aos_lock);
 }
 HLE_FORCE("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE", "stop playback", void, h_au_Stop, void *g) { au_stop_at(g, __builtin_return_address(0)); }
@@ -425,8 +472,10 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
       if (df && b && b->ptr && b->size) fwrite(b->ptr, 1, (size_t)b->size, df); }
     pthread_mutex_lock(&a->m);
     uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
-    uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);
-    int ok = qt - qh < QMAX;
+    // Each accepted buffer occupies a slot until the game takes it back.
+    // This leaves room in the released queue for every pending buffer on Stop.
+    uint32_t taken = atomic_load_explicit(&a->rel_head, memory_order_relaxed);
+    int ok = qt - taken < QMAX;
     // the buffer's data pointer and size are taken now, as the audout service does: the game's AudioOutBuffer is its own to change once appended (Xenoblade
     // Chronicles 3 set its buffers up again for the output it opened after an operation mode change while they were queued, and the device callback copied from a
     // null pointer); the struct's address stays the buffer's identity for GetReleasedAudioOutBuffer

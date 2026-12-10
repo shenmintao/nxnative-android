@@ -7,7 +7,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-EXEC = ROOT / 'nxnative/dm/android/gfx_vk_exec.c'
+STATE = ROOT / 'nxnative/dm/android/gfx_vk_exec_state.inc'
+DRAWS = ROOT / 'nxnative/dm/android/gfx_vk_exec_draws.inc'
+PASSES = ROOT / 'nxnative/dm/android/gfx_vk_exec_passes.inc'
 
 
 def statement(source, start_text):
@@ -17,26 +19,29 @@ def statement(source, start_text):
 
 class LrzVendor(unittest.TestCase):
     def setUp(self):
-        self.source = EXEC.read_text(encoding='utf-8')
+        self.state = STATE.read_text(encoding='utf-8')
+        self.draws = DRAWS.read_text(encoding='utf-8')
+        self.passes = PASSES.read_text(encoding='utf-8')
 
     def test_defaults_and_overrides(self):
         cc = shutil.which('cc') or shutil.which('clang')
         if not cc:
             self.skipTest('a host C compiler is required')
-        s = self.source
+        s = self.state
         start = s.index('static int lrz_vendor(void) {')
         vendor = s[start:s.index('\n', start)]
         reads = '\n'.join(statement(s, t) for t in ('g_x_cutany = (e = getenv("DM_VK_X_CUTANY"))', 'g_lrz_touch = (e = getenv("DM_VK_LRZ_TOUCH"))',
                                                    'g_psplit_depth = (e = getenv("DM_VK_PASS_SPLIT_DEPTH"))'))
-        split = statement(s, 'int depth_split_ok =')
+        split = statement(self.draws, 'int depth_split_ok =')
         code = r'''
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 static struct { struct { unsigned vendorID; } props; } V;
-static int g_x_cutany, g_lrz_touch, g_psplit_depth, auto_result, auto_calls;
+enum { VQ_LRZ_TOUCH = 1 };
+static int vk_quirk(int q) { return q == VQ_LRZ_TOUCH ? V.props.vendorID == 0x5143 : 0; }
+static int g_x_cutany, g_lrz_touch, g_psplit_depth;
 static struct { int daspect, pass_open; } S;
-static int pass_split_depth_auto(void) { auto_calls++; return auto_result; }
 ''' + vendor + r'''
 static void read_env(void) { const char *e;
 ''' + reads + r'''
@@ -49,16 +54,13 @@ int main(int argc, char **argv) {
         int adreno = V.props.vendorID == 0x5143;
         assert(g_x_cutany == !adreno && g_lrz_touch == adreno && g_psplit_depth == -1);
         S.daspect = 0; assert(depth_ok());                              // colour passes: always
-        S.daspect = 2; auto_result = 0; assert(depth_ok() == !adreno);  // depth passes: Adreno only through its resource checks
-        auto_result = 1; assert(depth_ok());
-        if (adreno) { S.pass_open = 2; auto_result = 1; assert(!depth_ok()); }   // (the checks need the pass begun)
-        else assert(auto_calls == 0);
+        S.daspect = 2; assert(depth_ok() == !adreno);                   // depth passes: non-Adreno splits by default
     } else if (!strcmp(mode, "forced")) {   // DM_VK_X_CUTANY=0, DM_VK_LRZ_TOUCH=1, DM_VK_PASS_SPLIT_DEPTH=0
         assert(!g_x_cutany && g_lrz_touch && g_psplit_depth == 0);
-        S.daspect = 2; auto_result = 1; assert(!depth_ok());
+        S.daspect = 2; assert(!depth_ok());
     } else {                                // DM_VK_X_CUTANY=1, DM_VK_LRZ_TOUCH=0, DM_VK_PASS_SPLIT_DEPTH=1
         assert(g_x_cutany && !g_lrz_touch && g_psplit_depth == 1);
-        S.daspect = 2; auto_result = 0; assert(depth_ok());
+        S.daspect = 2; assert(depth_ok());
     }
     return 0;
 }
@@ -80,11 +82,11 @@ int main(int argc, char **argv) {
 
     def test_lrz_touches_follow_the_switch(self):
         # every depth touch is behind g_lrz_touch, so a non-Adreno default skips them all
-        lines = [l for l in self.source.splitlines() if 'lrz_touch(' in l and 'static void lrz_touch' not in l]
+        lines = [l for l in self.passes.splitlines() if 'lrz_touch(' in l and 'static void lrz_touch' not in l]
         self.assertTrue(lines)
         for line in lines:
             self.assertTrue('g_lrz_touch' in line or 'cut_touch' in line, line)
-        self.assertIn('cut_touch = g_lrz_touch &&', self.source)
+        self.assertIn('cut_touch = (g_lrz_touch &', self.passes)
 
 
 if __name__ == '__main__':

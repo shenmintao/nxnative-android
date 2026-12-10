@@ -11,6 +11,8 @@
 #endif
 void *memcpy(void *d, const void *s, size_t n) { uint8_t *p = d; const uint8_t *q = s; while (n--) *p++ = *q++; return d; }
 void *memset(void *d, int c, size_t n) { uint8_t *p = d; while (n--) *p++ = (uint8_t)c; return d; }
+int strcmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return (unsigned char)*a - (unsigned char)*b; }
+char *getenv(const char *k) { (void)k; return NULL; }
 #define BCDEC_STATIC
 #define BCDEC_BC4BC5_PRECISE
 #define BCDEC_IMPLEMENTATION

@@ -10,7 +10,8 @@
 #include "spv_nonwritable.h"
 #include "spv_depth_clip.h"
 /* SHADER TYPES */
-static struct { int vertex_stores, has_xfb, descriptor_buffer; VkDevice dev; VkPhysicalDeviceProperties props; } V;
+static struct { int vertex_stores, has_xfb, has_depth_clip_ctl, has_vp_out, sg_quad_all; uint32_t sg_stages, sg_ops; VkDevice dev; VkPhysicalDeviceProperties props; } V;
+int g_prof_on; uint64_t g_prof_ns[8];
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 static vkshader_t *g_shaders;
 static unsigned reds, modules;
@@ -31,21 +32,34 @@ static int vk_spv_sampler_use(const uint32_t *w, uint32_t n, const uint16_t *b, 
 static void vk_spv_uniform_extents(const uint32_t *w, uint32_t n, uint32_t *out, size_t nb) {}
 static int vk_spv_vertex_outputs(const uint32_t *w, uint32_t n, uint32_t mask, uint32_t **out, uint32_t *nn) { *out = NULL; *nn = n; return 0; }
 static uint32_t *vk_spv_trim_unused_distances(const uint32_t *w, uint32_t n, uint32_t *nn) { return NULL; }
+static uint32_t *bundle_spv(const bent *e, uint32_t *nw) { *nw = e->spv_len / 4; uint32_t *w = malloc(e->spv_len); memcpy(w, g_bundle + e->spv_off, e->spv_len); return w; }
+static uint32_t *spv_ubo_const_component(const uint32_t *w, uint32_t nw, uint32_t *onw, uint32_t *sites) { (void)w; (void)nw; (void)onw; (void)sites; return NULL; }
+static uint32_t *spv_ubo_component(const uint32_t *w, uint32_t nw, uint32_t *onw, uint32_t *sites) { (void)w; (void)nw; (void)onw; (void)sites; return NULL; }
+static uint32_t *spv_one_lane(const uint32_t *w, uint32_t nw, uint32_t ops, uint32_t *onw, char *why, size_t nwhy) { (void)w; (void)nw; (void)ops; (void)onw; if (nwhy) why[0] = 0; return NULL; }
+static uint32_t *spv_vs_init(const uint32_t *w, uint32_t nw, uint32_t *onw) { (void)w; (void)nw; (void)onw; return NULL; }
+static uint32_t *spv_strip_vpi(const uint32_t *w, uint32_t nw, uint32_t *onw, const char **why) { (void)w; (void)nw; (void)onw; *why = ""; return NULL; }
+enum { VQ_S2F_MASK = 1 };
+static int vk_quirk(int q) { (void)q; return 0; }
+static uint32_t *spv_s2f_mask(const uint32_t *w, uint32_t nw, uint32_t *onw, uint32_t *sites) { (void)w; (void)nw; (void)onw; (void)sites; return NULL; }
 static uint32_t *copy_words(const uint32_t *w, uint32_t n, uint32_t *nn) { uint32_t *out = malloc(n * 4); memcpy(out, w, n * 4); *nn = n; return out; }
-static uint32_t *spv_int_images(const uint32_t *w, uint32_t n, const uint16_t *b, const uint8_t *k, int nb, uint32_t *nn) { return copy_words(w,n,nn); }
-static uint32_t *spv_add_outputs(const uint32_t *w, uint32_t n, uint32_t mask, uint32_t *nn) { return copy_words(w,n,nn); }
+static uint32_t *spv_int_images(const uint32_t *w, uint32_t n, const uint16_t *b, const uint8_t *k, int nb, uint32_t *nn) { (void)b; (void)k; (void)nb; return copy_words(w,n,nn); }
+static uint32_t *spv_add_outputs(const uint32_t *w, uint32_t n, uint32_t mask, uint32_t *nn) { (void)mask; return copy_words(w,n,nn); }
 static uint32_t *spv_frag_depth(const uint32_t *w, uint32_t n, uint32_t *nn) { return copy_words(w,n,nn); }
 static uint32_t *spv_dual(const uint32_t *w, uint32_t n, uint32_t *nn) { return copy_words(w,n,nn); }
-static int vk_spv_vertex_inputs(const uint32_t *w, uint32_t n, uint64_t vin, uint32_t **out, uint32_t *nn) { *out = copy_words(w,n,nn); return 1; }
-static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b, uint32_t n) { return (VkDescriptorSetLayout)(uintptr_t)1; }
-static VkDescriptorType desc_type(int d) { return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; }
-static VkShaderStageFlags stage_flag(int st) { return VK_SHADER_STAGE_VERTEX_BIT; }
+static uint32_t *spv_alpha_test(const uint32_t *w, uint32_t n, int f, uint32_t r, uint32_t *nn) { (void)f; (void)r; return copy_words(w,n,nn); }
+static uint32_t *spv_vertex_signedness(const uint32_t *w, uint32_t n, uint64_t vi, uint32_t *nn) { (void)vi; return copy_words(w,n,nn); }
+static int vk_typed_color_output(void) { return 0; }
+static void spv_color_classes(const uint32_t *w, uint32_t n, uint32_t out[3]) { (void)w; (void)n; memset(out, 0, 3 * sizeof *out); }
+static uint32_t color_mismatch(const uint32_t c[3], uint32_t colors, int dual) { (void)c; (void)colors; (void)dual; return 0; }
+static uint32_t *spv_color_outputs(const uint32_t *w, uint32_t n, uint32_t colors, uint32_t *nn) { (void)colors; return copy_words(w,n,nn); }
+static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b, uint32_t n) { (void)b; (void)n; return (VkDescriptorSetLayout)(uintptr_t)1; }
+static VkDescriptorType desc_type(int d) { (void)d; return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; }
+static VkShaderStageFlags stage_flag(int st) { (void)st; return VK_SHADER_STAGE_VERTEX_BIT; }
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice dev, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    (void)dev; (void)a;
     captured_n = (uint32_t)ci->codeSize / 4; assert(captured_n <= 4096); memcpy(captured, ci->pCode, ci->codeSize);
     *out = (VkShaderModule)(uintptr_t)++modules; return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSizeEXT(VkDevice d, VkDescriptorSetLayout s, VkDeviceSize *out) { *out = 0; }
-VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutBindingOffsetEXT(VkDevice d, VkDescriptorSetLayout s, uint32_t b, VkDeviceSize *out) { *out = 0; }
 /* SHADER FUNCTIONS */
 
 static uint32_t words[4096], count;
@@ -100,12 +114,12 @@ int main(int argc,char **argv) {
         int patch=!feature&&stage!=1&&stage!=5;
         assert(decorated(captured,captured_n,10)==(unsigned)patch&&!decorated(captured,captured_n,20));assert(reds==(unsigned)patch);
         if(!patch)assert(captured_n==count&&!memcmp(captured,words,count*4));
-        // Actual shader_module path creates and caches variants from the retained base.
-        unsigned created=modules;VkShaderModule m=shader_module(s,1,0,0,0,0,0);assert(m&&m!=s->mod&&modules==created+1);
+        // Actual vk_shader_module_ path creates and caches variants from the retained base.
+        unsigned created=modules;VkShaderModule m=vk_shader_module_(s,1,0,0,0,0,0,0);assert(m&&m!=s->mod&&modules==created+1);
         assert(decorated(captured,captured_n,10)==(unsigned)patch&&!decorated(captured,captured_n,20));
-        assert(shader_module(s,1,0,0,0,0,0)==m&&modules==created+1&&reds==(unsigned)patch);
-        shader_module(s,0,0,1,0,0,0);assert(decorated(captured,captured_n,10)==(unsigned)patch);
-        shader_module(s,0,0,0,0,1,0);assert(decorated(captured,captured_n,10)==(unsigned)patch);
+        assert(vk_shader_module_(s,1,0,0,0,0,0,0)==m&&modules==created+1&&reds==(unsigned)patch);
+        vk_shader_module_(s,0,0,1,0,0,0,0);assert(decorated(captured,captured_n,10)==(unsigned)patch);
+        vk_shader_module_(s,0,0,0,0,1,0,0);assert(decorated(captured,captured_n,10)==(unsigned)patch);
         free_shader(s);
     }
     // The alternate file may write a buffer that the base only reads. It is
@@ -118,8 +132,8 @@ int main(int argc,char **argv) {
 #else
     setenv("DM_VK_SPV_DIR",argv[1],1);
 #endif
-    shader_module(s,0,0,1u<<31,0,0,0);assert(decorated(captured,captured_n,10)==1&&!decorated(captured,captured_n,20)&&reds==1);
-    alt_module(s,0,0);assert(reds==1);remove(path);free_shader(s);
+    vk_shader_module_(s,0,0,1u<<31,0,0,0,0);assert(decorated(captured,captured_n,10)==1&&!decorated(captured,captured_n,20)&&reds==1);
+    alt_module(s,0);assert(reds==1);remove(path);free_shader(s);
     // Unknown roots force the existing conservative mask; nothing is asserted read-only.
     init(1,0);OP(55,4,81);OP(62,81,71);assert(vk_spv_buffer_writes(words,count,bindings,storage,3,written)==2);
     assert(vk_spv_nonwritable(words,count,0,0,bindings,storage,written,3,&out,&n)==0&&!out);

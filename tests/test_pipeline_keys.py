@@ -13,7 +13,18 @@ from porter.prewarm import find_keys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'nxnative/dm/android/apk'))
 from pipeline_keys import read_keys
-from test_vk_guest_notify import function
+
+
+def function(source, signature):
+    start = source.index(signature)
+    i = source.index('{', start)
+    depth = 0
+    for j in range(i, len(source)):
+        if source[j] == '{': depth += 1
+        elif source[j] == '}':
+            depth -= 1
+            if depth == 0: return source[start:j + 1] + '\n'
+    raise ValueError(f'unclosed function {signature}')
 
 
 class PipelineKeys(unittest.TestCase):

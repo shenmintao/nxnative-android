@@ -167,9 +167,9 @@ class AndroidAstcBank(unittest.TestCase):
         cc = shutil.which('cc') or shutil.which('clang')
         if not cc: raise unittest.SkipTest('host C compiler required')
         cls.temp = tempfile.TemporaryDirectory(prefix='astc-bank-'); cls.exe = Path(cls.temp.name) / 'reader.exe'
-        android = ROOT / 'nxnative/dm/android'; zstd = ROOT / 'nxnative/dm/third_party/zstd/lib'
-        sources = [ROOT / 'tests/native/astc_bank.c', android / 'astc_bank.c', android / 'compat/sha256.c', *sorted((zstd / 'common').glob('*.c')), *sorted((zstd / 'decompress').glob('*.c'))]
-        command = [cc, '-O2', '-std=c11', '-D_GNU_SOURCE', '-DZSTD_DISABLE_ASM=1', '-I' + str(android), '-I' + str(android / 'compat/include'), *map(str, sources), '-pthread', '-o', str(cls.exe)]
+        android = ROOT / 'nxnative/dm/android'; zstd = ROOT / 'nxnative/dm/third_party/zstd'
+        sources = [ROOT / 'tests/native/astc_bank.c', android / 'astc_bank.c', android / 'compat/sha256.c', zstd / 'zstddeclib.c']
+        command = [cc, '-O2', '-std=c11', '-D_GNU_SOURCE', '-DZSTD_DISABLE_ASM=1', '-I' + str(android), '-I' + str(android / 'compat/include'), '-I' + str(zstd), *map(str, sources), '-pthread', '-o', str(cls.exe)]
         r = subprocess.run(command, capture_output=True, text=True)
         if r.returncode: raise AssertionError(r.stdout + r.stderr)
 
@@ -188,12 +188,13 @@ class AndroidAstcBank(unittest.TestCase):
         a = ROOT / 'nxnative/dm/android'
         source = (a / 'gfx_vk_tex.c').read_text(encoding='utf-8')
         self.assertIn('V.has_bc || !V.has_astc_decode', source)
-        self.assertIn('im = img_new(t, e ? &a : f)', source)
-        self.assertIn('if (im->astc) { astc_upload(im); return 1; }', source)
+        self.assertIn('im = img_new(t, e ? &a : kf)', source)
+        self.assertIn('if (im->astc) { astc_upload(im); free(copy); return; }', source)
         self.assertIn('VK_FORMAT_R8G8B8A8_UNORM', source[source.index('VkImageViewASTCDecodeModeEXT decode'):])
-        replay = (a / 'gfx_vk_exec.c').read_text(encoding='utf-8')
+        replay = (a / 'gfx_vk_exec_copies.inc').read_text(encoding='utf-8')
         self.assertIn('vk_tex_lossless(c->tex)', replay)
-        self.assertIn('vk_tex_lossless(c->src), *d = vk_tex_lossless(c->dst)', replay)
+        self.assertIn('s = vk_tex_lossless(c->src);', replay)
+        self.assertIn('d = vk_tex_lossless(c->dst);', replay)
         # The bank is ordinary runtime code, present in debug and release alike.
         self.assertNotIn('DM_RELEASE', (a / 'astc_bank.c').read_text())
         self.assertNotIn('DM_RELEASE', source[source.index('static void astc_init('):source.index('static vkimg_t *img_new(')])

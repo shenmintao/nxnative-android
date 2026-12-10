@@ -152,10 +152,11 @@ class DepthClip(unittest.TestCase):
         i = h.index('enum { RK_')
         types = h[i:h.index('} vkshader_t;', i) + len('} vkshader_t;')]
         prefix = (ROOT / 'tests/native/spv_nonwritable.c').read_text().split('/* SHADER FUNCTIONS */')[0].replace('/* SHADER TYPES */', types)
-        prefix = prefix.replace('int vertex_stores, has_xfb, descriptor_buffer;', 'int vertex_stores, has_xfb, descriptor_buffer, has_depth_clip_ctl;')
+        prefix = '#include <time.h>\n' + prefix
         funcs = '\n'.join(function(src, k) for k in ('static void shader_nonwritable(', 'static int shader_depth_clip(',
-                         'static VkShaderModule alt_module(', 'static void shader_variant_add(', 'static VkShaderModule shader_module(',
-                         'VkShaderModule vk_preraster_module('))
+                         'static VkShaderModule alt_module(',
+                         'static VkShaderModule vk_shader_module_(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd, uint64_t vi, uint32_t colors, int clip) {')) + '\n' + '\n'.join(
+                         line for line in src.splitlines() if line.startswith('VkShaderModule vk_preraster_module(') or line.startswith('    VkShaderModule m = vk_shader_module_(s, um, im, xo, 0,')) + '\n'
         body = r'''
 #include "vk_depth_variant.h"
 int main(int n,char**v){assert(n==2);FILE*f=fopen(v[1],"rb");assert(f);fseek(f,0,SEEK_END);long bytes=ftell(f);rewind(f);

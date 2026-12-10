@@ -33,21 +33,21 @@ class AstcImages(unittest.TestCase):
         bank_code = source[a:source.index('static vkimg_t *img_new(', a)]
         functions = '\n'.join(function(source, f) for f in (
             'static void bc_target(', 'static void bc_decode(', 'static int image_replace(',
-            'static void astc_upload(', 'static int pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int tracked) {', 'vkimg_t *vk_tex_lossless('))
+            'static void astc_upload(', 'static uint64_t pkg_hash(', 'static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_writes) {', 'vkimg_t *vk_tex_lossless('))
         code = (ROOT / 'tests/native/vk_astc.c').read_text(encoding='utf-8')
         code = code.replace('/* IMAGE TYPES */', fmt + '\n' + image).replace('/* BANK FUNCTIONS */', bank_code).replace('/* IMAGE FUNCTIONS */', functions)
-        zstd = ROOT / 'nxnative/dm/third_party/zstd/lib'
+        zstd = ROOT / 'nxnative/dm/third_party/zstd'
         with tempfile.TemporaryDirectory(prefix='vk-astc-') as temp:
             temp = Path(temp); c, exe, bank = temp / 'check.c', temp / 'check.exe', temp / 'bank'
             c.write_text(code, encoding='utf-8'); fixture(bank)
             r = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
                 '-Wno-unused-function', '-Wno-misleading-indentation', '-D_GNU_SOURCE', '-DZSTD_DISABLE_ASM=1',
-                '-idirafter', str(headers), '-I' + str(android), '-I' + str(android / 'compat/include'),
+                '-idirafter', str(headers), '-I' + str(android), '-I' + str(android / 'compat/include'), '-I' + str(zstd),
                 '-I' + str(ROOT / 'nxnative/dm/gfx/nvn/include'), '-I' + str(ROOT / 'nxnative/dm/gfx/nvn'),
-                '-I' + str(ROOT / 'nxnative/dm/gfx/tex'), '-I' + str(ROOT / 'nxnative/dm/third_party/bcdec'),
+                '-I' + str(ROOT / 'nxnative/dm/gfx/tex'),
                 str(c), str(android / 'astc_bank.c'), str(android / 'compat/sha256.c'),
                 str(ROOT / 'nxnative/dm/gfx/nvn/nvn_tex.c'), str(ROOT / 'nxnative/dm/gfx/tex/nvn_deswizzle.c'),
-                *map(str, sorted((zstd / 'common').glob('*.c'))), *map(str, sorted((zstd / 'decompress').glob('*.c'))),
+                str(ROOT / 'nxnative/dm/gfx/tex/nvn_bc.c'), str(zstd / 'zstddeclib.c'),
                 '-pthread', '-o', str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = subprocess.run([str(exe), str(bank)], capture_output=True, text=True)

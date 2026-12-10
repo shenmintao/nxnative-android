@@ -14,6 +14,18 @@
 #include <semaphore.h>
 #include <stdio.h>
 #include <errno.h>
+#ifdef DM_ANDROID
+#include <android/log.h>
+#endif
+#include "audio_route_policy.h"
+
+// AAudio's Binder/AIDL setup must not run on a small guest thread stack (upstream FIFA 21 Android 17 fix).
+#if defined(__aarch64__) && defined(DM_ANDROID)
+OSStatus dm_aaudio_big(OSStatus (*fn)(AudioUnit), AudioUnit u);
+__asm__(".text\n.p2align 2\n.globl dm_aaudio_big\n.hidden dm_aaudio_big\ndm_aaudio_big:\n    mov x16, x0\n    mov x0, x1\n    b dm_bigstack_enter\n");
+#else
+static OSStatus dm_aaudio_big(OSStatus (*fn)(AudioUnit), AudioUnit u) { return fn(u); }
+#endif
 
 struct dm_audio_component { int unused; };
 struct dm_audio_unit {
@@ -21,6 +33,7 @@ struct dm_audio_unit {
     AURenderCallbackStruct cb;
     int32_t frames_hint;
     AAudioStream *st; // stream APIs are serialized under control; callbacks never take it
+    int32_t requested_device;
     _Atomic(AAudioStream *) active;
     pthread_mutex_t control; pthread_t worker; sem_t wake;
     _Atomic int quitting, wanted;
@@ -39,6 +52,10 @@ static struct dm_audio_component g_output;
 enum { RECONNECT_GAP_MS = 100, RECONNECT_TICK_MS = 20, RECONNECT_BACKOFF_MS = 25, RECONNECT_BACKOFF_MAX_MS = 1000 };
 static uint64_t audio_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 static void *recover_stream(void *arg);
+static _Atomic int32_t g_output_device;
+void dm_aaudio_set_device(int32_t id) { atomic_store(&g_output_device, id); }
+int32_t dm_aaudio_get_device(void) { return atomic_load(&g_output_device); }
+int dm_aaudio_route_stale(AudioUnit u) { return u && u->requested_device != atomic_load(&g_output_device); }
 
 AudioComponent AudioComponentFindNext(AudioComponent after, const AudioComponentDescription *d) {
     return !after && d && d->componentType == kAudioUnitType_Output ? &g_output : NULL;
@@ -102,6 +119,11 @@ static void request_recovery(AudioUnit u, aaudio_result_t error) {
 }
 static void on_error(AAudioStream *st, void *ud, aaudio_result_t err) {
     AudioUnit u = ud;
+    if (err == AAUDIO_ERROR_DISCONNECTED && audio_route_fallback(&g_output_device, u->requested_device)) {
+#ifdef DM_ANDROID
+        __android_log_print(ANDROID_LOG_WARN, "dmhost", "AAudio selected device disconnected; falling back to system output");
+#endif
+    }
     if (st == atomic_load(&u->active) && !atomic_load(&u->quitting)) request_recovery(u, err);
 }
 // requestStop only asks: the data callback may still be running after it returns, and the host frees the output it pulls from once the unit is stopped
@@ -128,6 +150,8 @@ static OSStatus open_stream(AudioUnit u) {
     AAudioStreamBuilder *b; aaudio_result_t r = AAudio_createStreamBuilder(&b);
     if (r != AAUDIO_OK) return r;
     AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
+    u->requested_device = atomic_load(&g_output_device);
+    AAudioStreamBuilder_setDeviceId(b, u->requested_device);
     AAudioStreamBuilder_setSampleRate(b, (int32_t)u->fmt.mSampleRate);
     AAudioStreamBuilder_setChannelCount(b, (int32_t)u->fmt.mChannelsPerFrame);
     AAudioStreamBuilder_setFormat(b, u->fmt.mFormatFlags & kAudioFormatFlagIsFloat ? AAUDIO_FORMAT_PCM_FLOAT : AAUDIO_FORMAT_PCM_I16);
@@ -210,16 +234,17 @@ static void *recover_stream(void *arg) {
     }
     return NULL;
 }
-OSStatus AudioOutputUnitStart(AudioUnit u) {
+static OSStatus start_unit(AudioUnit u) {
     pthread_mutex_lock(&u->control);
     // Preserve a live track through ordinary menu/background holds: repeatedly
     // creating mixer tracks changed loudness/underruns on the existing tablet.
-    int reuse = u->st && !atomic_load(&u->failed) && AAudioStream_getState(u->st) == AAUDIO_STREAM_STATE_STARTED &&
+    int reuse = u->st && u->requested_device == atomic_load(&g_output_device) && !atomic_load(&u->failed) && AAudioStream_getState(u->st) == AAUDIO_STREAM_STATE_STARTED &&
         (!atomic_load(&u->held) || atomic_load(&u->sample_time) != u->stop_time);
     OSStatus status = reuse ? noErr : open_stream(u);
     if (!status) { atomic_store(&u->wanted, 1); atomic_store(&u->held, 0); }
     pthread_mutex_unlock(&u->control); return status;
 }
+OSStatus AudioOutputUnitStart(AudioUnit u) { return dm_aaudio_big(start_unit, u); }
 // A stop holds the stream (silence, see AudioOutputUnitStart): once it returns no callback is inside the host's render callback, and none enters it until
 // the next start (held is set before in_cb is read, and each callback counts itself in before it reads held)
 OSStatus AudioOutputUnitStop(AudioUnit u) {
@@ -231,14 +256,16 @@ OSStatus AudioOutputUnitStop(AudioUnit u) {
     atomic_store(&u->fault_at, 0); u->awaiting = u->gap_reported = 0; u->retry_at = u->retry_ms = 0;
     pthread_mutex_unlock(&u->control); return noErr;
 }
-OSStatus AudioUnitUninitialize(AudioUnit u) {
+static OSStatus uninitialize_unit(AudioUnit u) {
     AudioOutputUnitStop(u); pthread_mutex_lock(&u->control); stop_stream(u); close_stream(u); pthread_mutex_unlock(&u->control); return noErr;
 }
-OSStatus AudioComponentInstanceDispose(AudioComponentInstance u) {
+OSStatus AudioUnitUninitialize(AudioUnit u) { return dm_aaudio_big(uninitialize_unit, u); }
+static OSStatus dispose_unit(AudioComponentInstance u) {
     if (!u) return noErr;
     atomic_store(&u->wanted, 0); atomic_store(&u->held, 1); atomic_store(&u->quitting, 1); sem_post(&u->wake);
     pthread_join(u->worker, NULL); // callbacks never wait for this thread or take control
     pthread_mutex_lock(&u->control); stop_stream(u); close_stream(u); pthread_mutex_unlock(&u->control);
     sem_destroy(&u->wake); pthread_mutex_destroy(&u->control); free(u); return noErr;
 }
+OSStatus AudioComponentInstanceDispose(AudioComponentInstance u) { return dm_aaudio_big(dispose_unit, u); }
 // AudioConverter (AAC -> PCM) is on MediaCodec: dm/android/compat/audioconverter_mediacodec.c

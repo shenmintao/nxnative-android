@@ -16,9 +16,9 @@ class PipeRobustTest(unittest.TestCase):
         headers = next(ndk.glob('toolchains/llvm/prebuilt/*/sysroot/usr/include'), None) if ndk else None
         if not cc or not headers:
             self.skipTest('host compiler and Vulkan headers required')
-        src = (ROOT / 'nxnative/dm/android/gfx_vk_exec.c').read_text(encoding='utf8')
+        src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_pipelines.inc').read_text(encoding='utf8')
         start = src.index('static uint32_t pipe_robust_mask(void) {')
-        end = src.index('\nstatic VkPipeline compute_pipeline(', start)
+        end = src.index('\nstatic VkPipeline build_pipeline(', start)
         snippet = src[start:end]
         code = r'''
 #include <assert.h>

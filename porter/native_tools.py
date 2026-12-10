@@ -40,7 +40,7 @@ def textures(ndk, logs, env):
     tools = Path(ndk) / 'toolchains/llvm/prebuilt' / ('windows-x86_64' if windows else 'linux-x86_64') / 'bin'
     src = paths.REPO / 'porter/native'
     files = [src / 'texture_codec.c', paths.DM / 'gfx/nvn/nvn_tex.c', paths.DM / 'gfx/tex/nvn_deswizzle.c']
-    inputs = files + [src / 'bc_astc.h', src / 'texture_include/string.h', paths.DM / 'third_party/bcdec/bcdec.h',
+    inputs = files + [src / 'bc_astc.h', src / 'texture_include/string.h', src / 'texture_include/stdlib.h', paths.DM / 'third_party/bcdec/bcdec.h',
                       paths.DM / 'gfx/nvn/nvn_tex.h', paths.DM / 'gfx/tex/nvn_deswizzle.h']
     flags = ['--target=' + ('x86_64-pc-windows-msvc' if windows else 'x86_64-linux-gnu'), '-O3', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
              '-I' + str(src / 'texture_include'), '-I' + str(paths.DM / 'gfx/nvn')]

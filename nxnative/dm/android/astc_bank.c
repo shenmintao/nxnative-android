@@ -3,7 +3,7 @@
 // expand a pack at launch or accept an unchecked decompressed allocation size.
 #include "astc_bank.h"
 #include <CommonCrypto/CommonDigest.h>
-#include "../third_party/zstd/lib/zstd.h"
+#include "zstd.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
