@@ -13,6 +13,7 @@ for d in (DM / 'games', DM / 'tools', DM / 'android/tools', DM / 'gfx/tools', NX
 import android_profile   # noqa: E402
 import game              # noqa: E402
 import nacp              # noqa: E402
+import nso               # noqa: E402
 import pack_nup          # noqa: E402
 import profile_guess     # noqa: E402
 import romfs             # noqa: E402

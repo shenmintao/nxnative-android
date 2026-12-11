@@ -21,7 +21,13 @@ VK_FNS(DEFINE) VK_DEV_FNS(DEFINE)
 static vkpool_t g_pool[MAXPOOL]; static int g_npool, g_pool_ord[MAXPOOL]; static uint32_t g_pool_gen;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
 static uint64_t g_set_epoch = 1, g_tex_gen, g_samp_gen, g_num_um, g_num_im, g_ubolog_key, g_tex_sseq;
-static uint64_t g_c2h[6], g_sseqh[6], g_ssboh[6]; static int g_c2fast; static int g_c2_check; static uint64_t g_c2_checked, g_c2_bad;
+static uint64_t g_c2h[6], g_sseqh[6], g_ssboh[6], g_x_logfs; static int g_c2fast; static int g_c2_check; static uint64_t g_c2_checked, g_c2_bad;
+enum { TVC = 1 };
+static struct { uint64_t epoch, gen; int tid, dim, arr, sc, num; } g_tvc[TVC];
+static int dm_sdk_ounce(void) { return 0; }
+static vkpool_t *ubo_pool_find(int st, int reg, uint64_t a) { (void)st; (void)reg; (void)a; return NULL; }
+int vk_ubd_empty(void) { return 1; }
+int vk_gpu_pending(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 unsigned g_tbuf_copies;   /* (gfx_vk_tex.c: per-bind texel buffer copies) */
 static int g_x_nosetmemo, g_tracing, g_var_now, g_x_nosetc, g_x_nodrvc, g_x_setverify, g_x_nodispbar;
 int g_x_inflkeep;   // gfx_vk_exec.c's (vk_ubd_land reads it)
@@ -101,6 +107,8 @@ uint32_t vk_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryProperty
 static struct { VkDescriptorBufferInfo bi[96]; VkDescriptorType type[96]; } descriptors[256];
 static unsigned nset;
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) { assert(++nset < 256); return (VkDescriptorSet)(uintptr_t)nset; }
+VkDescriptorSet vk_set_find(uint64_t h, VkDescriptorSetLayout l, const uint64_t *k, size_t n) { (void)h; (void)l; (void)k; (void)n; return VK_NULL_HANDLE; }
+VkDescriptorSet vk_set_new(uint64_t h, VkDescriptorSetLayout l, const uint64_t *k, size_t n) { (void)h; (void)k; (void)n; return vk_alloc_set(l); }
 static void update_sets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
     for (unsigned i = 0; i < n; i++) { unsigned s = (unsigned)(uintptr_t)w[i].dstSet, b = w[i].dstBinding;
         assert(s && s <= nset && b < 96 && w[i].descriptorCount == 1 && w[i].pBufferInfo);

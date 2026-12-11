@@ -1924,7 +1924,7 @@ VkDescriptorSet vk_set_new(uint64_t h, VkDescriptorSetLayout l, const uint64_t *
             if (!v || (e[i].gen != gen && v->gen == gen) || ((e[i].gen != gen) == (v->gen != gen) && e[i].fence < v->fence)) v = &e[i];
         }
     }
-    if (!v || g_nkept > 4 * XSETC) return vk_alloc_set(l);
+    if (!v || g_nkept > 4 * XSETC) { extern uint64_t g_set_key_bypass; g_set_key_bypass++; return vk_alloc_set(l); }
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (v->set) {
         if (v->l == l) set = v->set;

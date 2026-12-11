@@ -30,7 +30,7 @@ class AstcImages(unittest.TestCase):
         a = header.index('struct vkimg {')
         image = 'typedef struct vkimg vkimg_t;\n' + header[a:header.index('\n};', a) + 4]
         a = source.index('static dm_astc_bank *g_astc_bank;')
-        bank_code = source[a:source.index('static vkimg_t *img_new(', a)]
+        bank_code = source[a:source.index('// The sRGB / UNORM twin', a)]
         functions = '\n'.join(function(source, f) for f in (
             'static void bc_target(', 'static void bc_decode(', 'static int image_replace(',
             'static void astc_upload(', 'static uint64_t pkg_hash(', 'static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_writes) {', 'vkimg_t *vk_tex_lossless('))

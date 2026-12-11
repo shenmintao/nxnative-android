@@ -46,7 +46,7 @@ static void capture_red(const char *fmt, ...) {
         code += next(line for line in header.splitlines() if line.startswith('#define VKRED_ONCE(')) + '\n'
         code += between(header, 'typedef struct { VkFormat vk;', 'const vkfmt_t *vk_fmt')
         code += between(header, 'typedef struct vkimg vkimg_t;', 'vkimg_t *vk_tex(')
-        code += between(header, 'typedef struct __attribute__((packed)) { uint8_t kind, desc, dim, flags;', '_Static_assert(sizeof(dmsv_bind)')
+        code += between(header, 'enum { RS_NONE', '_Static_assert(sizeof(dmsv_bind)')
         code += r'''
 static struct { VkDevice dev; VkPhysicalDevice pd; int has_astc_decode; } V;
 static uint64_t g_wseq, g_tex_gen=1, g_set_epoch=1, g_x_logfs;
@@ -85,6 +85,7 @@ static uint64_t mtl_last_fence(void) { return 4; }
 static VkSampler samp_for(int st, const dmsv_bind *b, uint64_t h, int n) {
     (void)st; (void)b; (void)h; (void)n; return (VkSampler)(uintptr_t)99;
 }
+static VkSampler vk_dummy_sampler(void) { return (VkSampler)(uintptr_t)99; }
 static VkImageView vk_dummy_view(int dim, int arr, int ms, int storage, int is_int) {
     ++dummy_calls; dummy_dim=dim; dummy_arr=arr; dummy_ms=ms; dummy_storage=storage; dummy_int=is_int;
     return dummy;
@@ -103,7 +104,7 @@ static int fb_copy_on(void) { return 0; }
         code += setup + '    return im;\n}\n'
         code += between(tex, 'typedef struct vview', '// ---------------- texture / sampler ID tables')
         code += between(exe, 'enum { TVC =', 'static uint64_t g_num_um')
-        code += between(exe, 'static int tex_desc_for(', '// Reuse within a submission')
+        code += between(exe, 'static int tex_desc_for(', '// Reuse across submissions')
         code += r'''
 static void reset(int target, unsigned w, unsigned h, unsigned layers, unsigned samples) {
     vk_tex_view_drop_all(&image); memset(g_tvc,0,sizeof g_tvc); ++g_set_epoch;

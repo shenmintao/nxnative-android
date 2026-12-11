@@ -39,7 +39,7 @@ EXPORT int linear_bc(const uint8_t *src, uint64_t size, uint8_t *dst, unsigned w
     unsigned bx = (w + 3) / 4, by = (h + 3) / 4, row = bx * bpb;
     if (!w || !h || !z || th > 5 || td > 5 || (bpb != 8 && bpb != 16)) return -1;
     for (unsigned k = 0; k < z; k++) for (unsigned y = 0; y < by; y++) for (unsigned x = 0; x < row; x += bpb) {
-        uint64_t off = linear ? ((uint64_t)k * by + y) * row + x : nvn_bl_offset(x, y, k, row, by, th, td);
+        uint64_t off = linear ? ((uint64_t)k * by + y) * row + x : nvn_bl_offset(x, y, k, row, by, th, td, 0);
         if (off > size || bpb > size - off) return -1;
         memcpy(dst + ((uint64_t)k * by + y) * row + x, src + off, bpb);
     }

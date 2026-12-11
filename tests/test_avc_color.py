@@ -113,7 +113,7 @@ class AvcColor(unittest.TestCase):
         state = source[source.index('#define QMAX'):source.index('static int movie_reset_state(')]
         parameters = source[source.index('static void keep_ps('):source.index('static void set_csd(')]
         queue = source[source.index('static void read_format('):source.index('// collect the pictures')]
-        output = source[source.index('static void nv12_rgba('):]
+        output = source[source.index('static void nv12_rgba('):source.index('int mavc_take_picture(')]
         code = r'''
 #include <stdint.h>
 #include <stdlib.h>

@@ -22,6 +22,7 @@ DM_AUDREN_SECOND	bool		profile	start	hle_audren.c	a second renderer the game ope
 DM_AUDREN_TRACE	str		debug	live	hle_audren.c	logs the first 200 renderer updates with the frames rendered since the previous one, and the next 300 catch-up frames (`audren: catch-up at update …`): the calling thread, the time since the previous update and the frames queued ahead. Animal Crossing: New Horizons: 14-25 catch-ups a second with or 
 DM_BG_SLEEP_MS	int	50	debug	live	hle_thread.c	In the Android app's background (the game held): guest sleeps, yields and spin-wait passes take at least this many ms in one system call, and memlog, the silent sink and DM_CTL slow down; Android ends a cached app over 2% of a core (Pokopia, 23 Nov). 0 = as in front. Read each time the app goes to the background
 DM_BOOTPROF	str		debug	?	nvn_mtl.m main.c	
+DM_CONTROL_NACP	str		debug	?	hle_fs.c	path to control.nacp for nn::fs::GetCacheStorageMax (falls back to control.nacp beside DM_ROMFS)
 DM_CRASH_TOMBSTONE	str		debug	?	crash.c	
 DM_CTL	str		app	?	hle_hid.c	the control file of a development build (ctl.txt: key presses, env lines, shots); release builds ignore it
 DM_CUTS_OFF	str		profile	start	loader.c	Comma list of words: puts the original bytes back for the registered cuts (mods/<module>.cuts.tsv) whose reason contains one of them (case-insensitive), without porting again. A profile uses it to ship cuts that are off by default (`ultrawide` for Digimon Story: Time Stranger; delete the line from env.txt to turn them on). It only suits cuts whose original bytes are plain instructions or data: the rewriter ran over the new bytes, not the original ones.
@@ -237,7 +238,6 @@ DM_RUMBLE_LOG	str		debug	?	hle_hid.c	Count input values before deduplicating mot
 DM_SAVE	str		app	?	saves_android.c nvn_mtl.m hle_fs.c	the save folder (the Android front end sets it)
 DM_SCREEN_MATCH	str		debug,ios	?	front_mac.m	
 DM_SF_TRACE	str		debug	?	hle_sf.c	
-DM_SHADER_CBUF_BOUNDS	bool	0	profile	start	shader_vk.py	1 = translator treats RZ-based LDC offsets as unsigned absolute and clamps folded constant-buffer loads to the 64 KiB bank (shader_vk.py)
 DM_SHAKE_G	float		debug	start	front_android.c DmGamepad.m	how hard (in G beyond gravity, 1.5 by default) the device must be shaken for the controller's six-axis sensor to be shaken (`DM_BTN_SHAKE`, `host/hle_hid.c`; Super Mario Odyssey's cap throw). Each detected shake logs `front end: device shaken (peak … G)`; `ctl.txt` `Shake~0.4` shakes it without the 
 DM_SHARED_FONT	str		porter	?	hle_sdk16.c	the standard shared font the player chose (porter --shared-font)
 DM_SHARED_FONT_EXT	str		porter	?		the Nintendo extension shared font the porter made (nintendo_ext.ttf)

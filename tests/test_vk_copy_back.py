@@ -59,8 +59,8 @@ int main(void) {
         copy_back = csrc.function(core, 'static void pools_copy_back(const struct vksub *s) {')
         if 'static uint64_t pool_merge_back(' in core:
             copy_back = core[core.index('static uint64_t pool_merge_back('):start] + copy_back
-        start = core.index('static void vk_pools_sync_(VkCommandBuffer cb) {')
-        sync = csrc.function(core, 'static void vk_pools_sync_(VkCommandBuffer cb) {')
+        hot_sync = csrc.function(core, 'static int hot_sync_on(void) {')
+        sync = hot_sync + csrc.function(core, 'static void vk_pools_sync_(VkCommandBuffer cb) {')
         cache_sync = csrc.function(core, 'static void pool_cache_sync(')
         dc_cvac = csrc.function(core, 'static void dc_cvac_range(')
         harness = r'''
@@ -100,7 +100,7 @@ static int checked_mprotect(void *a, size_t n, int prot) {
 }
 #define mprotect checked_mprotect
 DIRTY
-typedef struct { uint64_t lo, hi, mem; uint8_t *shadow; int synced, flags, baseline_complete, noncoherent, zero_copy; uint8_t *baseline; uint64_t stamp, stamp0; const void *span; } vkpool_t;
+typedef struct { uint64_t lo, hi, mem; uint8_t *shadow; int synced, flags, baseline_complete, noncoherent, zero_copy; uint8_t *baseline; uint64_t stamp, stamp0; const void *span; uint8_t *hot; size_t nhot; } vkpool_t;
 static vkpool_t g_pool[5]; static int g_npool = 5;
 static pthread_rwlock_t g_pool_mu = PTHREAD_RWLOCK_INITIALIZER;
 struct vksub { struct { uint64_t lo, hi; } gw[2]; int ngw, readback_ranges; };

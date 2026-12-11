@@ -12,16 +12,21 @@ typedef int pthread_mutex_t;
 #define pthread_mutex_lock(p) ((void)(p))
 #define pthread_mutex_unlock(p) ((void)(p))
 typedef struct { int depth,stencil,vk; } vkfmt_t;
+typedef struct { uint64_t source_bytes; } dm_astc_entry;
 typedef struct vkimg {
     uint64_t pool,used,pkg_used,pkg_vgen,pkg_stamp,pkg_seen,pkg_hash;
-    int64_t off,size; int flags,looked,packaged,pkg_sparse,pkg_released,gpu_w;
+    int64_t off,size; int flags,looked,packaged,pkg_sparse,pkg_released,gpu_w,sidecar_tracked;
     const void *pkg_span,*pkg_mem,*lin_mem;size_t pkg_len,lin_len;
-    void *img,*mem,*sub,*full;
+    void *img,*mem,*sub,*full,*astc_bc,*astc_pending;
+    const dm_astc_entry *astc;
     struct vkimg *bc_draw; // No compressed-format stand-in in this family fixture.
     struct vkimg *fb_twin;
     unsigned family_formats,family_closed;
     int format,content;
 } vkimg_t;
+static uint64_t g_astc_shadow;
+static const dm_astc_entry *astc_fetch(const tex_t *t,const vkfmt_t *f,uint8_t **bc,uint8_t **data) {(void)t;(void)f;*bc=*data=NULL;return NULL;}
+static vkfmt_t astc_format(const vkfmt_t *f,int source) {(void)source;return *f;}
 static unsigned written,uploads,created,dropped;
 static unsigned char retired[4096];
 static uint64_t g_tex_frame;
@@ -132,7 +137,7 @@ int main(void) {
     assert(vk_tex_(&plain)==refresh && refresh->content==0x55);
     storage[0]=0x83;
     // A real differing layout remains different even with equal formats.
-    b=a;b.serial=2;b.has_layout=1;b.d.pkg_block_h=2;assert(!same(a,b));a.d.pkg_block_h=2;assert(same(a,b));
+    b=a;b.serial=2;b.has_layout=1;b.d.pkg_layout=2;assert(!same(a,b));a.d.pkg_layout=2;assert(same(a,b));
     a=base_tex(NVN_FORMAT_RGBA8,1);b=base_tex(NVN_FORMAT_RGBA8_SRGB,2);
     for(int mask=1;mask<=3;mask++){a.has_pkg_data=mask&1;b.has_pkg_data=(mask>>1)&1;assert(!same(a,b));}a.has_pkg_data=b.has_pkg_data=0;
     a.d.flags=b.d.flags=NVN_TEXTURE_FLAGS_LINEAR;assert(!same(a,b));a.d.flags=b.d.flags=0;

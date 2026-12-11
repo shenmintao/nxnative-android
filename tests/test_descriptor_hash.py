@@ -18,9 +18,10 @@ class DescriptorHash(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         source = csrc.unit((ROOT / 'nxnative/dm/android/gfx_vk_exec.c'))
+        core = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
         fnv = source[source.index('static inline uint64_t fnv('):
-                     source.index('static void drv_shared(')]
-        cache = csrc.between(source, 'enum { SETC =', 'static struct { uint64_t h, epoch; VkBuffer b;')
+                     source.index('uint64_t g_c2_hit,')]
+        xsetc = csrc.between(core, 'enum { XSETC =', 'VkDescriptorSet vk_empty_set(')
         start = source.index('    uint64_t tb1 = tick(); g_ns_set_build += tb1 - tb0;')
         start = source.index('\n', start) + 1
         block = source[start:source.index('    // verify: the same content', start)]
@@ -33,18 +34,27 @@ class DescriptorHash(unittest.TestCase):
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-static uint64_t g_set_epoch = 1, g_set_hits, g_set_new, g_set_key_bypass, g_ns_set_hash, g_ns_set_new;
+#include "nxnative/dm/gfx/nvn/nvn_hmap.h"
+enum { SET_KEY_WORDS = 2048 };
+typedef struct { int counted; } vk_dpools;
+static vk_dpools g_kept = {.counted = -1};
+static uint64_t g_fence, g_done, g_obj_gen = 1, g_set_hits, g_set_new, g_set_key_bypass, g_ns_set_hash, g_ns_set_new, alloc_id;
 static int g_tracing, g_x_nosetc, updates, force_collision;
 static struct { VkDevice dev; } V;
 static uint64_t tick(void) { return 0; }
+static uint64_t vk_obj_gen(void) { return g_obj_gen; }
+static uint64_t vk_fence_done(void) { return g_done; }
 static VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
-    (void)layout; return (VkDescriptorSet)(uintptr_t)(g_set_new + 1);
+    (void)layout; return (VkDescriptorSet)(uintptr_t)(++alloc_id);
+}
+static VkDescriptorSet dp_alloc_from(vk_dpools *p, VkDescriptorSetLayout layout) {
+    (void)p; (void)layout; return (VkDescriptorSet)(uintptr_t)(++alloc_id);
 }
 VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(VkDevice device, uint32_t nw,
     const VkWriteDescriptorSet *writes, uint32_t nc, const VkCopyDescriptorSet *copies) {
     (void)device; (void)nw; (void)writes; (void)nc; (void)copies; updates++;
 }
-''' + cache + fnv.replace('static inline uint64_t fnv(', 'static inline uint64_t fnv_real(', 1) + r'''
+''' + xsetc + fnv.replace('static inline uint64_t fnv(', 'static inline uint64_t fnv_real(', 1) + r'''
 // Inject collisions deterministically; never search for a naturally colliding key.
 static uint64_t fnv(uint64_t h, const void *p, size_t n) {
     return force_collision ? 0x1234 : fnv_real(h, p, n);
@@ -57,9 +67,13 @@ static VkDescriptorSet cached(VkDescriptorSetLayout layout, VkWriteDescriptorSet
 ''' + block + r'''
     return set;
 }
+static void free_setfree(void *p) { setfree_t *f = p; free(f->v); free(f); }
 static void reset(void) {
-    memset(g_setc, 0, sizeof g_setc);
-    g_set_epoch++; g_set_hits = g_set_new = g_set_key_bypass = updates = 0;
+    for (int i = 0; i < XSETC; i++) free(g_xsetc[i].key);
+    memset(g_xsetc, 0, sizeof g_xsetc);
+    nvn_hm_clear(&g_setfree, free_setfree);
+    g_nkept = g_fence = g_done = alloc_id = 0;
+    g_obj_gen++; g_set_hits = g_set_new = g_set_key_bypass = updates = 0;
     g_tracing = g_x_nosetc = 0;
 }
 static void image_padding(VkDescriptorImageInfo *info, unsigned char byte) {
@@ -87,8 +101,11 @@ static void padding_reuse(void) {
         for (unsigned i = 0; i < n; i++) image_padding(&images[i], 0xa5);
         assert(cached(VK_NULL_HANDLE, &w, 1) == first);
         assert(g_set_new == 1 && g_set_hits == 1 && updates == 1);
-        // Reuse is still limited to the submission epoch.
-        g_set_epoch++;
+        // Cross-submit cache reuses across submissions while live, and invalidates on object generation change.
+        g_fence++;
+        assert(cached(VK_NULL_HANDLE, &w, 1) == first);
+        assert(g_set_hits == 2 && updates == 1);
+        g_obj_gen++;
         assert(cached(VK_NULL_HANDLE, &w, 1) != first);
         assert(g_set_new == 2 && updates == 2);
     }
@@ -149,12 +166,13 @@ static void ownership_and_modes(void) {
         VkDescriptorSet a = cached(VK_NULL_HANDLE, &w, 1), b = cached(VK_NULL_HANDLE, &w, 1);
         assert(a != b); g_tracing = g_x_nosetc = 0;
     }
-    g_set_epoch++; assert(cached(VK_NULL_HANDLE, &w, 1) != restored);
+    g_obj_gen++; assert(cached(VK_NULL_HANDLE, &w, 1) != restored);
     assert(g_set_key_bypass == 0);
 }
 static VkDescriptorSet normalized_set(VkDescriptorBufferInfo value, uint32_t *offset) {
+    enum { RD_UBO, RD_SSBO };
     struct { int dyn[1]; } shader = {{1}}, *s = &shader;
-    struct { uint32_t binding; } binding = {3}, *b = &binding;
+    struct { uint32_t binding; int desc; } binding = {3, RD_UBO}, *b = &binding;
     struct { uint32_t b, o; int i; } dp[1]; int nd = 0, i = 0; unsigned nw = 0;
     VkDescriptorBufferInfo bi[1] = {value};
     VkWriteDescriptorSet w[1] = {{.dstBinding = 3, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -210,7 +228,7 @@ static void exhausted_storage(void) {
     g_x_nosetc = 1; cached(VK_NULL_HANDLE, &w, 1); g_x_nosetc = 0;
     g_tracing = 1; cached(VK_NULL_HANDLE, &w, 1); g_tracing = 0;
     assert(g_set_key_bypass == 4);
-    g_set_epoch++; a = cached(VK_NULL_HANDLE, &w, 1);
+    g_done = ++g_fence; a = cached(VK_NULL_HANDLE, &w, 1);
     assert(cached(VK_NULL_HANDLE, &w, 1) == a && g_set_key_bypass == 4);
 }
 static void oversized_key(void) {
@@ -268,8 +286,8 @@ int main(int argc, char **argv) {
         cls.exe = Path(cls.tmp.name) / 'test'
         src.write_text(code, encoding='utf-8')
         subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-                        *(['-fsanitize=address,undefined', '-g'] if os.environ.get('NX2A_TEST_SANITIZERS') else []), '-I',
-                        str(ROOT / 'nxnative/dm/third_party/vulkan-headers/include'),
+                        *(['-fsanitize=address,undefined', '-g'] if os.environ.get('NX2A_TEST_SANITIZERS') else []),
+                        '-I', str(ROOT), '-I', str(ROOT / 'nxnative/dm/third_party/vulkan-headers/include'),
                         str(src), '-o', str(cls.exe)], check=True, capture_output=True, text=True)
 
     def run_case(self, case):

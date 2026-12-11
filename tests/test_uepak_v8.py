@@ -70,18 +70,20 @@ def pak_fixture(path, archive, method_bytes=1, compress_pak=False, *, deleted=Fa
 
 
 def nvn_main(path):
-    image = bytearray(0x100)
-    struct.pack_into('<I', image, 4, 0x10)
-    image[0x10:0x14] = b'MOD0'
-    struct.pack_into('<i', image, 0x14, 0x10)
-    struct.pack_into('<qQqQ', image, 0x20, 6, 0x60, 5, 0x90)
-    struct.pack_into('<I', image, 0x78, 1)
-    image[0x91:0xA4] = b'nvnBootstrapLoader\0'
+    text = bytearray(0x20)
+    struct.pack_into('<I', text, 4, 0x1000)
+    ro = bytearray(0x20)
+    ro[0x00:0x04] = b'MOD0'
+    struct.pack_into('<i', ro, 0x04, 0x1000)
+    data = bytearray(0xC0)
+    struct.pack_into('<qQqQ', data, 0x00, 6, 0x2040, 5, 0x2070)
+    struct.pack_into('<I', data, 0x58, 1)
+    data[0x71:0x84] = b'nvnBootstrapLoader\0'
     header = bytearray(0x100)
     header[:4] = b'NSO0'
-    struct.pack_into('<III4xIII4xIII', header, 0x10, 0x100, 0, 0x20, 0x120, 0x20, 0x20, 0x140, 0x40, 0xC0)
+    struct.pack_into('<III4xIII4xIII', header, 0x10, 0x100, 0, 0x20, 0x120, 0x1000, 0x20, 0x140, 0x2000, 0xC0)
     struct.pack_into('<III', header, 0x60, 0x20, 0x20, 0xC0)
-    path.write_bytes(header + image)
+    path.write_bytes(header + text + ro + data)
 
 
 class UnrealV8(unittest.TestCase):

@@ -31,7 +31,7 @@ static int decoding,legacy_order;
 static const char *bank_path;
 static const char *mock_getenv(const char *name) { return strcmp(name,"DM_VK_ASTC_BANK") ? NULL : bank_path; }
 #define getenv mock_getenv
-#define VKLOG(...) ((void)0)
+#define VKLOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 #define VKRED_ONCE(...) ((void)++errors)
 static void die(const char *fmt, ...) { (void)fmt; abort(); }
 static int sparse_tex(const tex_t *t) { (void)t; return 0; }

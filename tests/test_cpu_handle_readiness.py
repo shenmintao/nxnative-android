@@ -39,7 +39,7 @@ class Readiness(unittest.TestCase):
 #define die(...) abort()
 static uint64_t g_fence,done;static int waits,cuts,resumes;
 typedef struct {uint64_t lo,hi;} ubd_t;
-static ubd_t g_ubd[512];static int g_nubd;
+static ubd_t g_ubd[512];static int g_nubd,g_ninfl;
 static void sub_gpu_wrote(uint64_t a,uint64_t n){}
 void vk_cross_invalidate(uint64_t a,uint64_t n){(void)a;(void)n;}
 static int sparse_mode,sparse_fragmented;
@@ -72,7 +72,7 @@ typedef struct {int nbind;const dmsv_bind *b;int cpuready;} vkshader_t;
 static uint64_t address,length;static int reads;
 static void cpu_ready(uint64_t a,uint64_t n){address=a;length=n;reads++;}
 STAGE
-static void reset(void){g_ngw=g_nubd=g_fence=done=waits=cuts=resumes=ended=0;g_vk_cpu_ready=1;sparse_mode=sparse_fragmented=0;}
+static void reset(void){g_ngw=g_nubd=g_ninfl=g_fence=done=waits=cuts=resumes=ended=0;memset(g_gw_mask,0,sizeof g_gw_mask);g_gw_mask_all=g_gw_mask_done=0;g_vk_cpu_ready=1;sparse_mode=sparse_fragmented=0;}
 int main(void){
  reset();vk_gpu_wrote(100,8);vk_cpu_ready(104,4);assert(cuts==1&&resumes==1&&waits==1);
  reset();vk_gpu_wrote(100,8);vk_cpu_ready(108,4);assert(!cuts&&!waits);
@@ -96,7 +96,7 @@ int main(void){
  replay_ready(100,8);assert(!ended&&!waits&&!cuts);
  ready_env="1";cpu_ready_config();replay_ready(100,8);assert(ended==1&&waits==1&&cuts==1);
  reset();g_vk_cpu_ready=0;ready_env=NULL;cpu_ready_config();vk_gpu_wrote(100,8);vk_cpu_ready(100,8);assert(waits==1&&cuts==1);
- dmsv_bind b={.kind=RK_TEX_UBO,.reg=7,.count=32,.off=352};vkshader_t s={1,&b};
+ dmsv_bind b={.kind=RK_TEX_UBO,.reg=7,.count=32,.off=352};vkshader_t s={1,&b,0};
  S.ubo[1][7]=(p_bind_buf){0x10000,65536};shader_cpu_ready(&s,1);assert(reads==1&&address==0x10160&&length==252);
  S.ubo[1][7].size=356;shader_cpu_ready(&s,1);assert(length==4);int before=reads;
  S.ubo[1][7].size=352;shader_cpu_ready(&s,1);assert(reads==before);

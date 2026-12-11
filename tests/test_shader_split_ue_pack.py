@@ -144,7 +144,7 @@ class Products(unittest.TestCase):
         (cls.tmp / 'ue_shaders').mkdir()
         (cls.tmp / 'ue_shaders' / 'ShaderArchive-Test.ushaderbytecode').write_bytes(
             archive([(lslg(b'SV', code_area(4096, i)), 0) for i in range(8)] + [(lslg(b'SP', code_area(2048, i)), 3) for i in range(4)]))
-        (cls.tmp / 'main.nso').write_bytes(bytes(0x100))   # an empty NSO: no shaders in main
+        (cls.tmp / 'main.nso').write_bytes(b'NSO0' + bytes(0xFC))   # an empty NSO: no shaders in main
 
     @classmethod
     def tearDownClass(cls):

@@ -15,21 +15,23 @@ from porter.upstream import BuildError
 
 
 def main_nso(path):
-    image = bytearray(0x200)
-    struct.pack_into('<II', image, 0, 0x14000004, 0x60)
-    struct.pack_into('<I', image, 0x10, 0xd503201f)
-    image[0x60:0x64] = b'MOD0'
-    struct.pack_into('<i', image, 0x64, 0x40)
-    struct.pack_into('<ii', image, 0x70, 0x20, 0x2c)
-    image[0x80:0x84] = bytes((1, 3, 3, 3))
-    struct.pack_into('<qQqQ', image, 0xa0, 6, 0x100, 5, 0x130)
-    struct.pack_into('<I', image, 0x118, 1)
-    image[0x131:0x144] = b'nvnBootstrapLoader\0'
+    text = bytearray(0x40)
+    struct.pack_into('<II', text, 0, 0x14000004, 0x1000)
+    struct.pack_into('<I', text, 0x10, 0xd503201f)
+    ro = bytearray(0x60)
+    ro[0x00:0x04] = b'MOD0'
+    struct.pack_into('<i', ro, 0x04, 0x1000)
+    struct.pack_into('<ii', ro, 0x10, 0x20, 0x2c)
+    ro[0x20:0x24] = bytes((1, 3, 3, 3))
+    data = bytearray(0x160)
+    struct.pack_into('<qQqQ', data, 0x00, 6, 0x2060, 5, 0x2090)
+    struct.pack_into('<I', data, 0x78, 1)
+    data[0x91:0xa4] = b'nvnBootstrapLoader\0'
     header = bytearray(0x100); header[:4] = b'NSO0'
-    struct.pack_into('<III4xIII4xIII', header, 0x10, 0x100, 0, 0x40, 0x140, 0x40, 0x60, 0x1a0, 0xa0, 0x160)
+    struct.pack_into('<III4xIII4xIII', header, 0x10, 0x100, 0, 0x40, 0x140, 0x1000, 0x60, 0x1a0, 0x2000, 0x160)
     header[0x40:0x50] = bytes(range(16))
     struct.pack_into('<III', header, 0x60, 0x40, 0x60, 0x160)
-    path.write_bytes(header + image)
+    path.write_bytes(header + text + ro + data)
 
 
 def container(path, library=True, version=4):

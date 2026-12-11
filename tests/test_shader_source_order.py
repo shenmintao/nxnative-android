@@ -66,8 +66,13 @@ class ShaderSourceOrder(unittest.TestCase):
         argv = ['shader_split.py', (root / 'RomFS').as_posix(), (root / 'main').as_posix(),
                 (out / 'pkg').as_posix(), *((out / f).as_posix() for f in files)]
         split_os = mock.Mock(wraps=os)
-        split_os.path, split_os.sep = path, sep
-        split_os.walk = lambda directory: ((d.replace('\\', '/'), dirs, fs) for d, dirs, fs in os.walk(directory))
+        split_path = mock.Mock(wraps=path)
+        for fn in ('exists', 'getsize', 'isdir', 'isfile'):
+            real = getattr(os.path, fn)
+            setattr(split_path, fn, lambda p, _real=real: _real(os.fspath(p).replace('\\', '/')))
+        split_os.path, split_os.sep = split_path, sep
+        split_os.listdir = lambda p='.': os.listdir(os.fspath(p).replace('\\', '/'))
+        split_os.walk = lambda directory: ((d.replace('\\', '/'), dirs, fs) for d, dirs, fs in os.walk(os.fspath(directory).replace('\\', '/')))
         with mock.patch.object(self.split.cf, 'ProcessPoolExecutor', SerialPool), mock.patch.object(self.split, 'os', split_os):
             with mock.patch.object(self.split, 'open', open_fixture, create=True), mock.patch.object(sys, 'argv', argv):
                 with mock.patch.dict(os.environ, {'DM_SPLIT_AOC': (root / 'DLC').as_posix(), 'DM_GLSLC_CAPTURE': '', 'DM_UE_SHADERS': '', 'J': '1'}):

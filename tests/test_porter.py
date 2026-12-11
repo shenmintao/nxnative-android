@@ -239,7 +239,7 @@ class DataPack(unittest.TestCase):
             port = SimpleNamespace(aw=t / 'android', game=t / 'game', patched=t / 'patched',
                 ap=profiles.load(NEO), g={'ipa': 'Test.ipa'}, app_name='Test', pkg_ver='v0', display='1.0',
                 aoc=None, lang='en-US', package='org.nx2a.test', dmsv=shaders, texture_target='bc',
-                fps_env=['DM_FPSLOCK=/example/fpslock.tsv'], fps_files={'fpslock.tsv': fps}, result={},
+                fps_env=['DM_FPS_LOCKS=/example/fpslock.tsv'], fps_files={'fpslock.tsv': fps}, result={},
                 button_font=lambda: (font_env, {'nintendo_ext.ttf': font}))
             for mode in ('embedded', 'external'):
                 with self.subTest(mode=mode), patch.object(pipeline, 'PROG'):

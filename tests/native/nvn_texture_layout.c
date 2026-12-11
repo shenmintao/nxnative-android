@@ -39,7 +39,7 @@ int main(void) {
     int fail = 0, n = (int)(sizeof driver / sizeof *driver);
     for (int i = 0; i < n; i++) {
         const shape_t *c = &driver[i];
-        nvn_texdesc d = {.target = c->target, .format = c->format, .flags = c->flags, .width = c->w, .height = c->h, .depth = c->depth, .levels = c->levels, .stride = c->stride, .pkg_block_h = c->pkg};
+        nvn_texdesc d = {.target = c->target, .format = c->format, .flags = c->flags, .width = c->w, .height = c->h, .depth = c->depth, .levels = c->levels, .stride = c->stride, .pkg_layout = c->pkg};
         nvn_texlayout l; nvn_tex_layout(&d, &l);
         uint64_t off1 = c->levels > 1 ? nvn_tex_level_offset(&d, 1) : 0;
         if (l.size != c->size || l.layer_size != c->layer || off1 != c->off1 || l.align != c->align || l.tileH != c->th || l.tileD != c->td) {
@@ -56,7 +56,7 @@ int main(void) {
     // while round-tripping every mip and layer, including packaged 3D slices.
     for (int i = 0; i < n; i++) {
         const shape_t *c = &driver[i]; if (c->flags & 0x50) continue;
-        nvn_texdesc d = {.target=c->target,.format=c->format,.flags=c->flags,.width=c->w,.height=c->h,.depth=c->depth,.levels=c->levels,.stride=c->stride,.pkg_block_h=c->pkg};
+        nvn_texdesc d = {.target=c->target,.format=c->format,.flags=c->flags,.width=c->w,.height=c->h,.depth=c->depth,.levels=c->levels,.stride=c->stride,.pkg_layout=c->pkg};
         nvn_texlayout l; nvn_tex_layout(&d,&l);
         uint8_t *guard=malloc((size_t)l.size+64); if(!guard) return 2;
         memset(guard,0xa5,(size_t)l.size+64); uint8_t *storage=guard+32;

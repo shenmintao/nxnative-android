@@ -48,8 +48,17 @@ class DescriptorCapacity(unittest.TestCase):
 #include "nxnative/dm/gfx/nvn/nvn_obj.h"
 #define VKLOG(...) ((void)0)
 ''' + between(header, 'enum { RK_SUPPORT', '_Static_assert(sizeof(dmsv_bind)') + r'''
-static struct { uint64_t tex[6][256], img[6][32], samp[6][32], tex_sseq[6][256]; } S;
-static uint64_t g_tex_sseq, g_num_um, g_num_im;
+typedef struct { uint64_t hi; } vkpool_t;
+typedef struct { uint64_t key; } stub_sh_t;
+static struct { uint64_t tex[6][256], img[6][32], samp[6][32], tex_sseq[6][256]; p_bind_buf ubo[6][16]; stub_sh_t *sh[2]; } S;
+static uint64_t g_tex_sseq, g_num_um, g_num_im, g_x_logfs, g_set_epoch, g_tex_gen;
+static int g_tracing, g_var_now, g_fb_redirect;
+enum { TVC = 1 };
+static struct { uint64_t epoch, gen; int tid, dim, arr, sc, num; } g_tvc[TVC];
+static vkpool_t *ubo_pool_find(int st, int reg, uint64_t a) { (void)st; (void)reg; (void)a; return NULL; }
+static int vk_ubd_empty(void) { return 1; }
+static int vk_gpu_pending(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
+static const void *nvn_sparse_address_pool(uint64_t a, uint64_t n) { (void)a; (void)n; return NULL; }
 // GCC: the harness keeps the address of stage_set's scratch array to check the writes into it, and reads it only while that call runs
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wdangling-pointer"

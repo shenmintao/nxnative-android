@@ -21,9 +21,9 @@ TID = '0100ABCD12340000'
 
 
 def nso(build, bss=16):
-    """A synthetic NSO, not game content: three uncompressed 16-byte segments (text, ro, data at 0, 16, 32) and bss after them"""
+    """A synthetic NSO, not game content: three uncompressed 16-byte segments (text, ro, data on pages 0, 0x1000, 0x2000) and bss after data"""
     h = bytearray(0x100); h[:4] = b'NSO0'; h[0x40:0x40 + len(build)] = build
-    for i in range(3): struct.pack_into('<III', h, 0x10 + i * 0x10, 0x100 + i * 16, i * 16, 16)
+    for i in range(3): struct.pack_into('<III', h, 0x10 + i * 0x10, 0x100 + i * 16, i * 0x1000, 16)
     struct.pack_into('<III', h, 0x60, 16, 16, 16); struct.pack_into('<I', h, 0x3c, bss)
     return bytes(h) + bytes(range(48))
 
@@ -77,9 +77,9 @@ class Mods(unittest.TestCase):
         self.assertEqual(res.romfs, [])
 
     def test_pchtxt_offsets_without_shift_strings_and_disabled_blocks(self):
-        text = (f'@nsobid-{self.bid}\n@enabled\n00000108 "hi\\n"\n@disabled\n00000110 FFFF\n@enabled\n00000114 0102 // trailing comment\n@stop\n00000118 FFFF\n')
+        text = (f'@nsobid-{self.bid}\n@enabled\n00000108 "hi\\n"\n@disabled\n00001100 FFFF\n@enabled\n00001104 0102 // trailing comment\n@stop\n00001108 FFFF\n')
         cut = self.cuts(self.run_mods(self.write('x.pchtxt', text)))[self.bid[:32]]
-        self.assertEqual([(o, a, b) for o, a, b, _ in cut], [(8, '08090a', '68690a'), (0x14, '1415', '0102')])
+        self.assertEqual([(o, a, b) for o, a, b, _ in cut], [(8, '08090a', '68690a'), (0x1004, '1415', '0102')])
 
     def test_pchtxt_errors(self):
         for text in (pchtxt(self.bid, '00000004 ABC'), pchtxt(self.bid, head='// no header'), f'@enabled\n00000104 AABB\n',
@@ -89,11 +89,11 @@ class Mods(unittest.TestCase):
                 with self.assertRaises(BuildError): self.run_mods(self.write('bad.pchtxt', text))
 
     def test_ips_and_ips32_by_file_name_with_runs(self):
-        self.write('m/exefs/' + self.bid.upper() + '.ips', ips([(0, b'\xde\xad'), (20, (3, 0x7f))]))
-        self.write('m/exefs/' + self.sdk_build.hex() + '0' * 24 + '.ips', ips([(36, b'\x01')], wide=True))   # 64 hex digits, the zeros after the 20 bytes
+        self.write('m/exefs/' + self.bid.upper() + '.ips', ips([(0, b'\xde\xad'), (0x1004, (3, 0x7f))]))
+        self.write('m/exefs/' + self.sdk_build.hex() + '0' * 24 + '.ips', ips([(0x2004, b'\x01')], wide=True))   # 64 hex digits, the zeros after the 20 bytes
         cuts = self.cuts(self.run_mods(self.root / 'm'))
-        self.assertEqual([c[:3] for c in cuts[self.bid[:32]]], [(0, '0001', 'dead'), (20, '141516', '7f7f7f')])
-        self.assertEqual([c[:3] for c in cuts[self.sdk_build.hex()[:32]]], [(36, '24', '01')])
+        self.assertEqual([c[:3] for c in cuts[self.bid[:32]]], [(0, '0001', 'dead'), (0x1004, '141516', '7f7f7f')])
+        self.assertEqual([c[:3] for c in cuts[self.sdk_build.hex()[:32]]], [(0x2004, '24', '01')])
 
     def test_ips_errors(self):
         for data in (b'NOTIPS', ips([(0, b'\x01')])[:-3], b'PATCH\x00\x00\x50\x00\x02\x01EOF', b'PATCH\x00\x01\x00\x00\x02'):
@@ -116,9 +116,9 @@ class Mods(unittest.TestCase):
             self.run_mods(self.write('only/exefs/' + 'ee' * 20 + '.ips', ips([(0, b'\x01')])).parent.parent)
 
     def test_writes_outside_overlapping_or_in_bss(self):
-        with self.assertRaisesRegex(BuildError, 'outside'): self.run_mods(self.write('a.pchtxt', pchtxt(self.bid, '0000002F AABB')))
-        self.assertEqual(self.cuts(self.run_mods(self.write('b.pchtxt', pchtxt(self.bid, '00000030 AABB'))))[self.bid[:32]][0][:3], (48, '0000', 'aabb'))   # bss: zeros
-        with self.assertRaisesRegex(BuildError, 'outside'): self.run_mods(self.write('c.pchtxt', pchtxt(self.bid, '00000040 AA')))   # past the bss
+        with self.assertRaisesRegex(BuildError, 'outside'): self.run_mods(self.write('a.pchtxt', pchtxt(self.bid, '0000200F AABB')))
+        self.assertEqual(self.cuts(self.run_mods(self.write('b.pchtxt', pchtxt(self.bid, '00002010 AABB'))))[self.bid[:32]][0][:3], (0x2010, '0000', 'aabb'))   # bss: zeros
+        with self.assertRaisesRegex(BuildError, 'outside'): self.run_mods(self.write('c.pchtxt', pchtxt(self.bid, '00002020 AA')))   # past the bss
         with self.assertRaisesRegex(BuildError, 'overlaps'): self.run_mods(self.write('d.pchtxt', pchtxt(self.bid, '00000004 AABBCCDD\n00000006 CCDD')))
         a, b = self.write('e1.pchtxt', pchtxt(self.bid)), self.write('e2/exefs/x.pchtxt', pchtxt(self.bid, '00000007 01'))
         with self.assertRaisesRegex(BuildError, 'overlaps a write of mod e1.pchtxt'): self.run_mods(a, b.parent.parent)   # two mods
@@ -155,10 +155,10 @@ class Mods(unittest.TestCase):
 
     def test_a_pack_of_several_mods_needs_one_picked(self):
         z = self.zip('pack.zip', {'60 FPS/exefs/' + self.bid + '.pchtxt': pchtxt(self.bid, '00000000 01'),
-                                  '21.9 Ultrawide/exefs/' + self.bid + '.pchtxt': pchtxt(self.bid, '00000010 02'), '21.9 Ultrawide/romfs/u.bin': b'u'})
+                                  '21.9 Ultrawide/exefs/' + self.bid + '.pchtxt': pchtxt(self.bid, '00001000 02'), '21.9 Ultrawide/romfs/u.bin': b'u'})
         with self.assertRaisesRegex(BuildError, "several mods.*'21.9 Ultrawide'.*'60 FPS'"): self.run_mods(z)
         res = self.run_mods(f'{z}::21.9 ultrawide')   # (the folder's name in any case)
-        self.assertEqual([c[0] for c in self.cuts(res)[self.bid[:32]]], [0x10]); self.assertTrue((res.romfs[0] / 'u.bin').is_file())
+        self.assertEqual([c[0] for c in self.cuts(res)[self.bid[:32]]], [0x1000]); self.assertTrue((res.romfs[0] / 'u.bin').is_file())
         with self.assertRaisesRegex(BuildError, 'no folder'): self.run_mods(f'{z}::nope')
 
     def test_refused_contents(self):

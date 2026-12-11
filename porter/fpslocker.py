@@ -35,7 +35,7 @@ def fetch(title_id, build_id, timeout=30):
 def nso_image(path):
     """main's memory image (text, ro, data at their offsets; no bss) and its build ID (32 hex digits), as patch_nso.py reads it"""
     from . import upstream
-    nso = upstream.load('nso')
+    nso = upstream.nso
     d = Path(path).read_bytes()
     if d[:4] != b'NSO0': raise Refused(f'{path} is not an NSO')
     try: m = nso.load(d, str(path))

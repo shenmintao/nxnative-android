@@ -18,7 +18,6 @@ The profile sets these for you (`android.tsv`); a player changes the pause menu 
 | `DM_FPS_PIN=60` | pin the governor at 60, 40 or 30 fps; 0 = no pin |
 | `DM_MOVIE_NATIVE_TEXTURE_ZERO_CAP=1` | 1 = native-texture video output accepts client buffer capacity 0 when Data() is a valid NVNtexture object (capacities 1..7 and NULL data are still rejected) |
 | `DM_MOVIE_RESET_STATE=1` | 1 = clear stale AAC packet state on movie decoder reset and reset AVC timestamp remapping on codec close/flush |
-| `DM_SHADER_CBUF_BOUNDS=1` | 1 = translator treats RZ-based LDC offsets as unsigned absolute and clamps folded constant-buffer loads to the 64 KiB bank (shader_vk.py) |
 | `DM_VK_DISPLAY_STORAGE=1` | 1 = a display texture may also be bound as a storage image without the NVN IMAGE flag (gfx_vk_tex.c) |
 | `DM_VK_GRAPHICS_STORAGE_WRITE=1` | 1 = disable descriptor-set memoization and mark bound storage buffers GPU-written for graphics shaders that write memory, so later CPU-decoded bindless handles … |
 | `DM_VK_STORAGE_USAGE=1` | 1 = an uncompressed colour image also gets storage usage, so a storage view can bind it without the NVN IMAGE flag (gfx_vk_tex.c) |

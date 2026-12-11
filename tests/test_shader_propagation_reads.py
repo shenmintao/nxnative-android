@@ -59,7 +59,7 @@ static class Check
         object ctx = RuntimeHelpers.GetUninitializedObject(ctxType);   // DebugMode false: the optimizer propagates
         ctxType.GetProperty("CurrentFunction").GetSetMethod(true).Invoke(ctx, new[] { fn });
         T("StructuredIr.AstOptimizer").GetMethod("Optimize", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
-            .Invoke(null, new[] { ctx, E(T("Translation.TargetLanguage"), "Spirv") });
+            .Invoke(null, new object[] { ctx, true });
     }
 
     public static void Main()

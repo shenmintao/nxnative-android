@@ -1,4 +1,5 @@
 """Exercise hot-block no-mprotect sync logic and state transitions offline."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,9 @@ class HotSyncTest(unittest.TestCase):
         end_sync = src.index('\n// Copied pools after a submission:', sync_fn_start)
         snippet = src[hot_fn_start:sync_fn_start] + src[sync_fn_start:end_sync]
         code = r'''
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #define DM_RELEASE 1
 #include <assert.h>
 #include <stdint.h>
@@ -121,7 +125,8 @@ int main(void) {
             c = folder / 'test.c'
             exe = folder / 'test.exe'
             c.write_text(code, encoding='utf8')
-            r = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-misleading-indentation', str(c), '-o', str(exe)],
+            r = subprocess.run([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-misleading-indentation',
+                                *([] if os.name == 'nt' else ['-pthread']), str(c), '-o', str(exe)],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True)

@@ -87,8 +87,8 @@ class AstcSidecar(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             port = SimpleNamespace(texture_target='astc', aw=root, game=root, aoc=None, tools={'ndk': 'mock'},
-                env={'DM_YAZ0_LIB': 'native-reader'}, o=SimpleNamespace(jobs=4, data_mode='external', out=root, touch=False),
-                g=Mock(), app_name='Mock', ap=Mock(), pkg_ver='v0', display='1', patched=root, dmsv=root, lang='en-US', package='org.example.test',
+                env={'DM_YAZ0_LIB': 'native-reader'}, o=pipeline.Options(folder=root, jobs=4, data_mode='external', out=root, touch=False),
+                g=Mock(), app_name='Mock', ap=Mock(romfs_zstd=False), pkg_ver='v0', display='1', patched=root, dmsv=root, lang='en-US', package='org.example.test',
                 fps_env=[], fps_files={}, result={}, button_font=lambda: ([], {}))
             def generate(*args):
                 self.assertEqual(os.environ.get('DM_YAZ0_LIB'), 'native-reader')
@@ -116,7 +116,7 @@ class AstcSidecar(unittest.TestCase):
             self.assertEqual(astc['requires'], ['other', 'astc-ldr', 'astc-unorm8'])
             self.assertEqual(profile.requires, ['bcn', 'other'])
             (root / 'fake.apk').write_bytes(b'fake')
-            adb = Mock(); adb.astc_textures.return_value = False
+            adb = Mock(); adb.astc_textures.return_value = False; adb.read_text.return_value = ''
             with patch('porter.install.Adb', return_value=adb):
                 with self.assertRaises(BuildError): install.install(root / 'fake.apk', root / 'astc', 'mock-adb')
             adb.install.assert_not_called()

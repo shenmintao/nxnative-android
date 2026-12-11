@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class GpuCodeVersion(unittest.TestCase):
     def test_precompiled_shader_range_and_runtime_compiler_floor(self):
         source = (ROOT / 'nxnative/dm/gfx/nvn/hle_nvn.c').read_text(encoding='utf-8')
-        table = csrc.between(source, 'static const int g_devinfo[]', '// The NVN API version')
+        table = csrc.between(source, 'enum { DEVINFO_RT =', 'static void nvn_api(')
         funcs = csrc.between(source, 'static void nvn_api(', 'NVN(nvnDeviceGetImageHandle,')
         sdk_define = next(line for line in (ROOT / 'nxnative/dm/host/dm.h').read_text(encoding='utf-8').splitlines() if line.startswith('#define DM_SDK_OLD('))
         harness = r'''
@@ -28,10 +28,12 @@ SDK_DEFINE
 typedef void NVNdevice;
 typedef unsigned NVNdeviceInfo;
 #define NVN(name, ret, ...) ret name(__VA_ARGS__)
-#define LOG(...) ((void)0)
-#define OLOG(...) ((void)0)
+#define LOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define OLOG(...) do { if (0) printf(__VA_ARGS__); } while (0)
 static int sdk, compiler_major, compiler_minor;
 static int dm_sdk_major(void) { return sdk; }
+static int dm_sdk_ounce(void) { return 0; }
+static int dm_sdk_nvn2_item(unsigned w, int *out) { (void)w; (void)out; return 0; }
 static int dm_glslc_gpu_code(int *major, int *minor) {
     *major = compiler_major; *minor = compiler_minor;
     return compiler_major > 0;

@@ -21,6 +21,9 @@ class PipeRobustTest(unittest.TestCase):
         end = src.index('\nstatic VkPipeline build_pipeline(', start)
         snippet = src[start:end]
         code = r'''
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <stdlib.h>
 #include <stdint.h>
