@@ -1730,7 +1730,7 @@ static int romfs_readable(ANativeActivity *act, int sdk) {   // 0: the game cann
         open_access_page(act, sdk); return 0;
     }
     if (ok < 0) LOG("[RED] RomFS: %s is outside the app's files folder, and whether the app has %s is not known (a Java call failed): starting the game anyway", r, what);
-    struct stat st; int e = stat(r, &st) ? errno : S_ISDIR(st.st_mode) ? 0 : ENOTDIR;
+    struct stat st; int e = stat(r, &st) ? errno : (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) ? 0 : ENOTDIR;
     if (e) { LOG("[RED] RomFS: %s is not there (errno=%d): an SD card that is not in, or a folder moved or renamed; porter install --romfs-at <folder> points the app at it "
                  "(--romfs-at app: back into the files folder). The game is not started", r, e); return 0; }
     LOG("RomFS: %s, outside the app's files folder (%s granted)", r, what);
@@ -1764,7 +1764,9 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     if (embedded < 0) { LOG("[RED] %s", asset_err[0] ? asset_err : "embedded game data failed"); g_quit = 1; return; }
     const char *droot = g_data_root[0] ? g_data_root : g_root;
     char dp[PATH_MAX];
-    snprintf(dp, sizeof dp, "%s/RomFS", droot); setenv("DM_ROMFS", dp, embedded ? 1 : 0);
+    snprintf(dp, sizeof dp, "%s/RomFS.img", droot);
+    if (access(dp, R_OK)) snprintf(dp, sizeof dp, "%s/RomFS", droot);
+    setenv("DM_ROMFS", dp, embedded ? 1 : 0);
     snprintf(p, sizeof p, "%s/save", act->internalDataPath); mkdir(p, 0700); setenv("DM_SAVE", p, 0);
     snprintf(p, sizeof p, "%s/temp", act->internalDataPath); mkdir(p, 0700); setenv("DM_TEMP", p, 0);
     snprintf(dp, sizeof dp, "%s/shaders.dmsv", droot); setenv("DM_VK_SHADERS", dp, embedded ? 1 : 0);

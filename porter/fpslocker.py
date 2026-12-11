@@ -34,15 +34,13 @@ def fetch(title_id, build_id, timeout=30):
 
 def nso_image(path):
     """main's memory image (text, ro, data at their offsets; no bss) and its build ID (32 hex digits), as patch_nso.py reads it"""
-    import lz4.block
+    from . import upstream
+    nso = upstream.load('nso')
     d = Path(path).read_bytes()
     if d[:4] != b'NSO0': raise Refused(f'{path} is not an NSO')
-    flags = struct.unpack_from('<I', d, 0xc)[0]; segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]; csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4.block.decompress(raw, uncompressed_size=sz) if flags >> i & 1 else raw
-    return bytes(img), d[0x40:0x50].hex()
+    try: m = nso.load(d, str(path))
+    except nso.Error as e: raise Refused(str(e)) from None
+    return bytes(m.image), m.build_id.hex()[:32]
 
 
 # ---- expressions (TinyExpr's syntax: ^ is a power) over FORMAT.md's globals ----

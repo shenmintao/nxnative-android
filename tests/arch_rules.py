@@ -12,7 +12,7 @@ def check(name, ok, detail=''):
 
 def strip_c(s): return re.sub(r'//[^\n]*', '', re.sub(r'/\*.*?\*/', '', s, flags=re.S))
 def strip_py(s): return re.sub(r'#[^\n]*', '', s)
-profiles = sorted(p.name for p in (R / 'nxnative/dm/games').iterdir() if p.is_dir() and re.fullmatch(r'0100[0-9A-F]{12}', p.name))
+profiles = sorted(p.name for p in (R / 'nxnative/dm/games').iterdir() if p.is_dir() and re.fullmatch(r'0[14]00[0-9A-F]{12}', p.name))
 names = set()
 for pid in profiles:
     g = R / 'nxnative/dm/games' / pid / 'game.tsv'
@@ -23,7 +23,7 @@ pkgs = set()
 for pid in profiles:
     a = R / 'nxnative/dm/games' / pid / 'android.tsv'
     if a.exists(): pkgs |= {l.split('\t')[1].strip() for l in a.read_text(encoding='utf-8').splitlines() if l.startswith('package\t')}
-GAME_RX = re.compile(r'0100[0-9A-Fa-f]{12}|\bNEO\b|Viractal|' + '|'.join(re.escape(k) + r'\b' for k in pkgs))   # profiles' own packages, not generic defaults
+GAME_RX = re.compile(r'0[14]00[0-9A-Fa-f]{12}|\bNEO\b|Viractal|' + '|'.join(re.escape(k) + r'\b' for k in pkgs))   # profiles' own packages, not generic defaults
 
 # per-build rows live in the profiles (dm/games/game.py BUILD_TABLES, patches.py), not in the core: no main build ID in core code (comments may name one)
 hits = []
@@ -50,7 +50,7 @@ for f in files:
     if not re.match(r'nxnative/dm/(host|gfx|tools)/', f) or not f.endswith(('.c', '.h', '.inc', '.m')): continue
     code = strip_c((R / f).read_text(encoding='utf-8', errors='replace'))
     # system titles (0100000000000000..0100000000001fff: firmware programs, system data such as hle_fs.c's MiiModel 0100000000000802, applets) are not games
-    if re.search(r'DM_ANDROID|__ANDROID__', code) and re.search(r'0100(?!00000000[01])[0-9A-Fa-f]{12}', code): hits.append(f)
+    if re.search(r'DM_ANDROID|__ANDROID__', code) and re.search(r'0[14]00(?!00000000[01])[0-9A-Fa-f]{12}', code): hits.append(f)
 check('shared core: no title-ID branch in Android-guarded code', not hits, ', '.join(hits))
 diff = subprocess.run(['git', '-C', str(R), 'log', '--format=%h', '--', 'nxnative/dm/host', 'nxnative/dm/gfx', 'nxnative/dm/tools', 'nxnative/dm/third_party'], capture_output=True, text=True).stdout.split()
 notes.append(f'{len(diff)} commits touch the shared core since the subtree')
@@ -60,7 +60,7 @@ KEYS = {'status', 'tested', 'package', 'orientation', 'requires', 'sysdata', 'se
 STATUS = {'playable', 'wip', 'boots', 'experimental'}
 bad = []
 for f in files:
-    m = re.match(r'nxnative/dm/games/(0100[0-9A-F]{12})/(.+)', f)
+    m = re.match(r'nxnative/dm/games/(0[14]00[0-9A-F]{12})/(.+)', f)
     if not m: continue
     if f.endswith(('.c', '.h', '.m', '.cs', '.sh')) or (f.endswith('.py') and m.group(2) != 'patches.py'): bad.append(f)
 check('profiles hold data only (code only as patches.py)', not bad, ', '.join(bad))
@@ -72,7 +72,7 @@ bad = []
 for f in files:
     m = re.match(r'nxnative/dm/games/([^/]+)/(.+)', f)
     if not m: continue
-    if not re.fullmatch(r'0100[0-9A-F]{12}', m.group(1)): bad.append(f'{f} (folder is not a title ID)')
+    if not re.fullmatch(r'0[14]00[0-9A-F]{12}', m.group(1)): bad.append(f'{f} (folder is not a title ID)')
     elif m.group(2) not in GAME_FILES: bad.append(f + (' (rename to README.md)' if m.group(2) == 'ANDROID.md' else ''))
 check('game folders hold only known profile files', not bad, ', '.join(bad))
 atsv = [f for f in files if f.endswith('/android.tsv') and f.startswith('nxnative/dm/games/')]

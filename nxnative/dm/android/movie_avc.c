@@ -24,6 +24,7 @@ struct mavc {
     int fstandard, ffull;                                  // Android color-standard and full-range flag for the current output format
     long nin, nout;                                        // inputs queued and pictures out since the codec started (or was flushed)
     struct { uint8_t *nv12; int w, h, standard, full; int64_t pts; } q[QMAX]; int nq;
+    uint8_t *last_pic;           // owned NV12 buffer exposed by the most recent mavc_take_picture
     uint8_t *au; size_t aucap;   // Annex B copy of the access unit being decoded
     int unknown_format_logged, dropped_picture_logged; // once per decoder, independently of other errors
     int red, rgba;               // rgba: pictures as 4-byte RGBA (native texture mode) instead of NV12
@@ -159,6 +160,7 @@ static void close_codec(mavc *a) { if (a->mc) { AMediaCodec_stop(a->mc); AMediaC
 void mavc_drop(mavc *a) {
     for (int i = 0; i < a->nq; i++) free(a->q[i].nv12);
     a->nq = 0;
+    free(a->last_pic); a->last_pic = NULL;
     if (a->mc) { AMediaCodec_flush(a->mc); a->nin = a->nout = 0; a->eos_sent = 0; a->last_in = INT64_MIN; a->npmap = 0; }   // a seek: pictures in the codec belong to the old position
     // As with the upstream decoder's history reset, timestamp remapping belongs only to the old position (opt-in DM_MOVIE_RESET_STATE=1).
     if (movie_reset_state()) a->synth = 0;
@@ -421,5 +423,26 @@ int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
         for (int r = 0; r < (chh + 1) / 2 && r < h / 2; r++) memcpy(dst + (size_t)w * h + (size_t)r * w, uv + (size_t)r * cs, (size_t)copied);
     }
     free(pic);
+    return 1;
+}
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out) {
+    if (flush) finish(a);
+    else if (!a->nq && a->mc && a->nin > a->nout) drain(a, 4000);
+    if (!a->nq) return 0;
+    free(a->last_pic);
+    a->last_pic = a->q[0].nv12;
+    int pw = a->q[0].w, ph = a->q[0].h, standard = a->q[0].standard, full = a->q[0].full;
+    int64_t pts = a->q[0].pts;
+    memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    if (out) {
+        int matrix = standard == 1 ? 2 : standard == 6 ? 5 : 1;   // vpx_color_space_t: BT.709=2, BT.2020=5, BT.601=1
+        *out = (mavc_picture){
+            .y = a->last_pic,
+            .uv = a->last_pic + (size_t)pw * ph,
+            .ystride = (size_t)pw,
+            .uvstride = (size_t)((pw + 1) & ~1),
+            .w = pw, .h = ph, .matrix = matrix, .full_range = full, .pts_us = pts,
+        };
+    }
     return 1;
 }

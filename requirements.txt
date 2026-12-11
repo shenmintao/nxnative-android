@@ -7,5 +7,6 @@ fonttools
 pyyaml
 backports.zstd; python_version < "3.14"
 pycryptodome   # NSZ / XCZ dumps (porter.dumps: AES-CTR, with zstd)
+zbic           # Switch 2 NSO ZBIC segments (system 22.0.0+)
 # the GUI (python -m gui); the CLI (python -m porter) runs without it
 PySide6

@@ -2408,3 +2408,33 @@ Readable vendor thermal/performance configurations are archived with source path
 - 从 `seedds/nxnative`（`a0607bc5`）移植 7 项跨平台修复：`79c22ce4`（`svcExitProcess` 正常退出）、`32f246a6`（`AudioOut` 剩余释放块重触发事件）、`be3c24bf`（返回地址 `ra - 1` 符号化）、`3627cfe0`（`DM_SLOWFRAME=0/off`）、`5c614f26`（拒绝重复可写存档挂载）、`b2961806`（`hle_uemalloc` 12 档延迟释放环与 64 KiB 对齐）、`f4392c29`（稀疏虚拟池 `g_vp` 二分查找）。
 - 验证：BotW（`01007EF00011E000`）与 `0100F43008C44000` 的 Android NDK debug/release 均 200/200 编过、0 失败（stripped `libdmhost.so` 2,461 KB）；全仓库 186 个测试模块中 172 个在 Py3.12 通过、2 个在 Py3.14 通过，余下仅因本机缺少 `capstone`/`backports.zstd` 及无头 PySide6 崩溃，0 代码回归。
 
+### Fire Emblem: Fortune's Weave（Switch 2）60 fps 优化与基线（第 3 项开关），2026-12-12
+
+- 场景与基线：`04007EF01F8AE000` v131072（SDK 22.2.0 Ounce / NVN2），TB323FU（Adreno 840）均衡模式、1080p 底座、首个战斗地图自动存档（724 draws / 92 passes / 323 compute dispatches）。`OFF-1/2`（`DM_ADAPTIVE_FPS=0`）：55.37 / 55.28 fps，掉帧 49–54 / 300，p99 25.00–33.34 ms；`NVN submit+present` p50 9.01–9.11 ms，`replay` 8.55–8.61 ms（`collecting` 3.99–4.00 ms、`new ones` 0.56–0.57 ms / 577 sets），`GPU` p50 14.20–14.28 ms（关键路径为 CPU replay）。
+- 假设（第 3 项内置开关）：`DM_ADAPTIVE_FPS=0` 解开 30 fps AV1 过场后的 40 fps DVFS 锁定；`DM_VK_MT_REPLAY=1` 隐藏 replay CPU 耗时；`DM_VK_OCCLUSION=0` 减少 GPU 遮挡查询开销。
+- 改动：仅切换 `env.txt` 开关，同包 2×OFF vs 2×ON 实测。
+- 结果：`DM_ADAPTIVE_FPS=0` 将过场后 3D 场景从 ~40 fps 恢复至 60 fps；`DM_VK_MT_REPLAY=1`（`mt1/mt2`）达 60.00 / 60.00 fps（+4.68 fps，连续 9 窗 0/2,700 掉帧，p99 16.67 ms，replay 7.77–7.86 ms）；`DM_VK_OCCLUSION=0` 为 55.04 fps（GPU p50 反增 14.20 → 14.47 ms）。
+- 结论：`DM_VK_OCCLUSION=0` 弃用；`DM_VK_MT_REPLAY=1` 有效但随后被第 2a 项通用 CPU 优化取代。
+
+### Fire Emblem：第 2a 项跨提交描述符缓存、动态 SSBO 与收集热路径优化，2026-12-12
+
+- 假设：基线 replay（8.58 ms）中 577 个描述符集每帧重建（0.56 ms）且 `collecting`（4.00 ms）反复线性扫描 323 次计算写入的 `g_gw[]`、锁 `g_vp_mu`（~1.5 万次/帧）与 `vk_dummy_view` 互斥锁（~1,910 次/帧）；消除这些瓶颈可将单线程 replay 压进 60 fps 预算。
+- 改动：移植 `shirai91/nx2android` PR #88（`KnlnKS/nx2android@9a9e3af655`）跨提交 4 路描述符缓存（保留完整 `set_key` `memcmp` 校验）+ 动态 SSBO（`VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`）；新增 `hle_nvn.c` 无锁 `[g_vp_lo, g_vp_hi)`、`gfx_vk_core.c` 512 位 `g_gw_mask`、`gfx_vk_tex.c` 无锁 dummy view，以及 `gfx_vk_exec_descriptors.inc` 共享 UBO 池缓存、32 元素 `RK_TEX_UBO` 批处理与 `g_pushc`/`g_c0c`（受 `g_c2fast` 门控）。
+- 结果（不含 `MT_REPLAY`，2×ON `exp2a_nomt1/2`）：**60.00 / 60.00 fps（+4.68 fps）**，掉帧 0–1 / 300（1 / 3,000），p99 16.67 ms；`submit+present` p50 9.05 → **5.77 / 5.83 ms（-36%）**，`replay` 8.58 → **5.36 / 5.53 ms（-37%）**，`descriptor sets` 3.41 → **1.66 / 1.71 ms（-51%）**，`collecting` 4.00 → **2.45 / 2.55 ms**，`new ones` 0.56 ms → **0.00 ms（0 新建/帧）**。
+- 校验与默认环境：`DM_VK_X_SETVERIFY=1` 14,500 次命中差异 0、0 RED、纹理视图创建 2,206 → 488（-78%）；恢复默认 `env.txt`（开自适应帧率、无 `MT_REPLAY`）实玩 1,800 帧锁定 **60.00 fps**（掉帧 1/1,800，late 0/64）；叠加 `MT_REPLAY=1` 反而抬高帧时间 p95（18.58 → 20.46–22.73 ms）。
+- 结论：保留第 2a 项全部通用改动，无需开启 `DM_VK_MT_REPLAY=1`；更新 `tests/test_vk_driver_cache.py` 适配 Switch 2 结构体，52 项相关单测全过（`test_vk_driver_cache` 12/12 通过）。
+
+### Fire Emblem：第 1 项上游审计与第 2b 项 `spirv-opt -O` 验证，2026-12-12
+
+- 第 1 项（`seedds/nxnative`）：`e284d8bb`（Ampere bindless-CB）、`f4392c29`（`g_vp` 二分）已在仓内；`14794eac`（多切片清图）Vulkan 已单次调用；`185b7dbf` 为 Metal 专属（Adreno 无 bindless 深度拆 pass）；`0655a35d`/`c7e3d5c6` 对应本地 `DM_VK_DEFER_CLEAR=1` 实测 92.0 → 92.0 pass、GPU p50 14.17 → 14.16 ms（-0.01 ms），低于噪声门槛，不另做移植。
+- 第 2b 项假设：对 16,928 个 SPIR-V 离线跑 `spirv-opt -O --skip-validation` 可缩减着色器体积并降低 Adreno 840 GPU 耗时。
+- 改动：离线生成 `shaders_opt.dmsv`（16,928/16,928 成功、0 拒绝，耗时 461 s；包体 289.5 → 177.0 MB，-38.9%），同机 2 轮实测对比（`spvopt1/2`）。
+- 结果：均锁定 60.00 fps（0 掉帧），但 GPU p50 **14.18–14.20 ms** vs 原版 14.17–14.20 ms（**+0.01 ms，无 GPU 收益**）；内存占用降 ~43–53 MiB（1381 → 1328–1338 MiB），驱动管线缓存 10 → 9.3 MB，截图画质正常。
+- 结论：Adreno 840 驱动已内置同等级 SPIR-V 优化，`spirv-opt -O` 无整帧/GPU 收益且显著增加转包耗时（+7.5 min），按规则不默认开启；设备已恢复原版 `shaders.dmsv` 与默认 `env.txt`。
+
+### 阶段交接（已试过 / 结论 / 下一步），2026-12-12
+
+- 已试过：Switch 2 完整适配（AV1/NVN2/Ampere/SDK 22.2.0）及 Fire Emblem 第 1/2/3 项性能实验（基线、`DM_ADAPTIVE_FPS=0`、`DM_VK_MT_REPLAY=1`、`DM_VK_OCCLUSION=0`、PR #88 跨提交描述符缓存+动态 SSBO+热路径、`DM_VK_DEFER_CLEAR=1`、`spirv-opt -O`）。
+- 结论：TB323FU 均衡模式 1080p 底座默认环境已稳锁 **60.00 fps**（replay 8.58 → 5.36 ms，GPU 14.18 ms）；所有保留改动均已通过单测与设备验证，未提交于 `feat/switch2-support` 分支（`prod.keys` 保持未追踪）。
+- 下一步：建议开启新会话后，按用户决定提交/推送 `feat/switch2-support` 分支，或对更后期的战斗/城镇重负载场景做长时验证。
+

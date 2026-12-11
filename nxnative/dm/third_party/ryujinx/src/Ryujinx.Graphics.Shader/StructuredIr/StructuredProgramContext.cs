@@ -58,8 +58,6 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
 
                 Info.IoDefinitions.Add(new IoDefinition(StorageKind.Input, IoVariable.Position));
-                // Software passthrough records the inputs it actually loads. Implicit native
-                // passthrough also forwards these built-ins without explicit IR loads.
                 if (nativeGeometryPassthrough)
                 {
                     Info.IoDefinitions.Add(new IoDefinition(StorageKind.Input, IoVariable.PointSize));
@@ -318,6 +316,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 int elemIndex = cbufOffset & 3;
 
                 ResourceManager.SetUsedConstantBufferBinding(binding);
+                ResourceManager.NoteUniformRead(binding, true, cbufOffset);   // nxnative: uniform bounds
 
                 IAstNode[] sources =
                 [

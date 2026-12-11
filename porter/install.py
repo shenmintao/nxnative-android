@@ -296,7 +296,7 @@ def install(apk, data, adb_exe, serial=None, replace_signer=False, romfs_at=None
         PROG.set(step='pushing the game data')
         pushed = dict(skip=(datapack.MANIFEST,) + (('env.txt',) if target else ()), exclude=(datapack.ROMFS,) if target else ())
         adb.push_tree(data, files, keep=datapack.KEEP_ON_DEVICE, **pushed,
-                      verify=lambda rel: rel.split('/', 1)[0] not in ('RomFS', 'aoc'),   # the game's own files change only with their version
+                      verify=lambda rel: rel.split('/', 1)[0] not in ('RomFS', 'RomFS.img', 'aoc'),   # the game's own files change only with their version
                       progress=lambda d, t, note: PROG.set(done=d, total=t, note=note), have=have)
         if own and extra:   # files of an older game version in the installer's own card folder, which the game would still find
             PROG.set(step=f'removing {len(extra):,} files from {target} that are not the pack\'s')

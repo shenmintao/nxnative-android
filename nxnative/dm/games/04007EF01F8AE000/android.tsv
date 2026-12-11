@@ -1,0 +1,6 @@
+# Fire Emblem Fortune's Weave on Android (Switch 2, v131072, SDK 22.2.0 Ounce, NVN2)
+# Verified on Lenovo TB323FU (Adreno 840, balanced mode, 1080p docked): boots at 60 fps menus, decodes 2560x1440 AV1 opening movie via MediaCodec, renders 3D intro scenes and battle map at locked 60.00 fps (default env) with audio.
+status	boots
+package	org.nx2a.t04007ef01f8ae000
+orientation	landscape
+requires	bcn

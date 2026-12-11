@@ -16,9 +16,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         {
             if (node.Value is TextureOperation texOp)
             {
-                // nx2android: a host that never scales the render (QueryHostSupportsRenderScale false: the Android chain, whose support buffer holds 1.0 in every
-                // render scale) gets no scale helpers. Each texel fetch called TexelFetchScale, whose branch and early return were inlined at every call: Fire Emblem:
-                // Three Houses' particle compute shaders (1,607 fetches in one loop) made the Adreno 830 compiler fail after 25 s (VK_ERROR_UNKNOWN or std::bad_alloc)
                 bool renderScale = context.GpuAccessor.QueryHostSupportsRenderScale();
                 node = InsertTexelFetchScale(context.Hfm, node, context.ResourceManager, context.Stage, renderScale);
                 node = InsertTextureSizeUnscale(context.Hfm, node, context.ResourceManager, context.Stage, renderScale);
@@ -304,7 +301,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             bool needsOffsetsEmulation = hasOffsets && !gpuAccessor.QueryHostSupportsTextureGatherOffsets();
 
-            bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !gpuAccessor.QueryHostSupportsNonConstantTextureOffset());
+            bool supportsRuntimeOffset = hasOffsets
+                ? gpuAccessor.QueryHostSupportsNonConstantTextureGatherOffsets()
+                : gpuAccessor.QueryHostSupportsNonConstantTextureOffset();
+            bool hasInvalidOffset = needsOffsetsEmulation || ((hasOffset || hasOffsets) && !supportsRuntimeOffset);
 
             bool isBindless = (texOp.Flags & TextureFlags.Bindless) != 0;
 
@@ -439,8 +439,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
 
             LinkedListNode<INode> oldNode = node;
 
-            if (isGather && !isShadow && hasOffsets)
+            if (isGather && hasOffsets)
             {
+                // The SPIR-V generator replaces NaN coordinates with zero before applying native offsets.
+                // Do the same before moving the offset into the coordinate.
+                for (int index = 0; index < coordsCount; index++)
+                {
+                    Operand source = sources[coordsIndex + index];
+                    Operand isNan = Local();
+                    Operand safeCoord = Local();
+                    node.List.AddBefore(node, new Operation(Instruction.IsNan, isNan, source));
+                    node.List.AddBefore(node, new Operation(Instruction.ConditionalSelect, safeCoord, isNan, ConstF(0), source));
+                    sources[coordsIndex + index] = safeCoord;
+                }
+
                 Operand[] newSources = new Operand[sources.Length];
 
                 sources.CopyTo(newSources, 0);

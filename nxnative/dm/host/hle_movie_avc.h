@@ -12,6 +12,9 @@ int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us);   // one acce
 // the next picture in presentation order, as NV12 (Y stride w, then interleaved UV at w*h, stride w; a smaller picture is padded with black, a larger one cropped):
 // 1 = a picture was written (its time in *pts_us), 0 = none yet; with flush every queued picture comes out (end of stream)
 int mavc_take(mavc *a, int flush, uint8_t *nv12, int w, int h, int64_t *pts_us);
+// Direct NV12 plane view of the next decoded picture (valid until the next mavc_take_picture / mavc_drop / mavc_free), for hle_codec_video.c
+typedef struct { const uint8_t *y, *uv; size_t ystride, uvstride; int w, h, matrix, full_range; int64_t pts_us; } mavc_picture;
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out);
 int mavc_queued(const mavc *a);
 int mavc_held(const mavc *a);   // pictures still to come out: queued, and (MediaCodec) still in the codec's pipeline; hle_movie.c has a weak one that says 0
 void mavc_set_rgba(mavc *a);   // pictures come out as 4-byte RGBA (stride w * 4) instead of NV12: the native texture mode

@@ -7,13 +7,16 @@ import importlib.util, sys
 
 from porter.paths import DM, NXNATIVE
 
-for d in (DM / 'games', DM / 'tools', DM / 'android/tools', DM / 'gfx/tools'):
+for d in (DM / 'games', DM / 'tools', DM / 'android/tools', DM / 'gfx/tools', NXNATIVE / 'scripts'):
     if str(d) not in sys.path: sys.path.insert(0, str(d))
 
 import android_profile   # noqa: E402
 import game              # noqa: E402
 import nacp              # noqa: E402
+import pack_nup          # noqa: E402
 import profile_guess     # noqa: E402
+import romfs             # noqa: E402
+import romfs_image       # noqa: E402
 import settings_registry # noqa: E402
 import trinity           # noqa: E402
 import uepak             # noqa: E402

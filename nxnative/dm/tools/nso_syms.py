@@ -3,19 +3,12 @@
 Usage: nso_syms.py <repo dm/host dir> <gameA ExeFS | -> <gameB ExeFS>   (A = the game the host already supports, B = the new one; - = no reference game, compare with the host hooks only)
 dm/games/profile_guess.py imports it (dynsyms, host_hooks) to guess a provisional profile."""
 import collections, glob, os, re, struct, sys
-import lz4.block
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import nso
 
 def load(path):
-    d = open(path, 'rb').read()
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2] + struct.unpack_from('<I', d, 0x3c)[0])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        if flags >> i & 1: raw = lz4.block.decompress(raw, uncompressed_size=sz)
-        img[mo:mo + sz] = raw
-    return bytes(img)
+    m = nso.load(open(path, 'rb').read(), path)
+    return bytes(m.image) + bytes(m.bss)
 
 def dynsyms(img):
     mod0 = struct.unpack_from('<I', img, 4)[0]

@@ -25,3 +25,8 @@ void guest_thread_init(void) {
     void **prev = pthread_getspecific(g_keyown); if (prev) own_free(prev);   // re-initialised on the same thread: free the previous set first (the new one is what the slots now point to)
     pthread_setspecific(g_keyown, own);
 }
+// Switch 2 SDKs (22.x) read the calling thread's kernel handle from TLR+0x110 (e.g. LockMutex/UnlockMutex fast path)
+void guest_thread_set_handle(uint32_t handle) {
+    uint8_t *tlr = dm_tsd_get(g_keytlr);
+    if (tlr) *(uint32_t *)(tlr + 0x110) = handle;
+}

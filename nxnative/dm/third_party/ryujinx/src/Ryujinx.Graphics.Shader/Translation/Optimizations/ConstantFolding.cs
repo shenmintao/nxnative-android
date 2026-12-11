@@ -149,6 +149,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     break;
 
                 case Instruction.IsNan:
+                case Instruction.FP32 | Instruction.IsNan:
                     EvaluateFPUnary(operation, (x) => float.IsNaN(x));
                     break;
 
@@ -162,18 +163,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         {
                             int vecIndex = operation.GetSource(2).Value;
                             int elemIndex = operation.GetSource(3).Value;
-                            if (Operand.CbufBounds)
-                            {
-                                // A constant bank is 64 KiB; widen before adding so out-of-bank reads cannot wrap into it.
-                                // Matches seedds/nxnative 56d340099b65.
-                                long cbufOffset = (long)(uint)vecIndex * 4 + (uint)elemIndex;
-                                operation.TurnIntoCopy(cbufOffset < Constants.ConstantBufferSize / 4 ? Cbuf(cbufSlot, (int)cbufOffset) : Const(0));
-                            }
-                            else
-                            {
-                                int cbufOffset = vecIndex * 4 + elemIndex;
-                                operation.TurnIntoCopy(Cbuf(cbufSlot, cbufOffset));
-                            }
+                            long cbufOffset = (long)(uint)vecIndex * 4 + (uint)elemIndex;
+
+                            // nxnative: a word past the 64 KiB bank reads 0, as a read past the size the game bound does (the uniform bounds zero it there).
+                            // Packed as it was, its high bits ran into the operand's slot field, and the read stretched another slot to hundreds of MB
+                            operation.TurnIntoCopy(cbufOffset < Constants.ConstantBufferSize / 4 ? Cbuf(cbufSlot, (int)cbufOffset) : Const(0));
                         }
                     }
 

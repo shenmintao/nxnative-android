@@ -130,22 +130,32 @@ static void imp_tick(uint8_t *base, int target) {
 }
 
 void dm_fps_lock_tick(void) {
-    static int state = -2, rows[NLOCKS], nrow, nlog[NLOCKS], target; static uint8_t *base; static const char *src;
+    static int state = -2, rows[NLOCKS], nrow, nlog[NLOCKS], target, t_nlog; static uint64_t t_ptr; static uint32_t t_field; static uint8_t *base; static const char *src;
     if (state == -1) return;
     if (state == -2) {
         state = -1;
         for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
             for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) { rows[nrow++] = k; base = g_mod[i].base; }
-            if (nrow && getenv("DM_FPS_LOCKS")) LOG("main: the host's own frame limit rows for this build; %s not used", getenv("DM_FPS_LOCKS"));
-            else if (!nrow) { imp_load(g_mod[i].build_id); if (g_nimp) base = g_mod[i].base; }
+            if (!nrow && g_mod[i].fps_target_ptr) { t_ptr = g_mod[i].fps_target_ptr; t_field = g_mod[i].fps_target_field; base = g_mod[i].base; }
+            if ((nrow || t_ptr) && getenv("DM_FPS_LOCKS")) LOG("main: the host's own frame limit rows for this build; %s not used", getenv("DM_FPS_LOCKS"));
+            else if (!nrow && !t_ptr) { imp_load(g_mod[i].build_id); if (g_nimp) base = g_mod[i].base; }
         }
-        if (!nrow && !g_nimp) return;
+        if (!nrow && !t_ptr && !g_nimp) return;
         int t = dm_pacing_target(&src);   // dm_pacing.c
         if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", k_locks[rows[r]].what, src);
+                  if (t_ptr) LOG("main: target frame rate left as the game sets it (%s)", src);
                   if (g_nimp) LOG("main: %d FPSLocker write(s) left out (%s 0)", g_nimp, src); return; }
         target = t; state = 0;
     }
     if (g_nimp) { imp_tick(base, target); return; }
+    if (t_ptr) {
+        uint64_t obj = 0; uint32_t cur = 0, want = (uint32_t)target;
+        if (rd((uint64_t)(uintptr_t)(base + t_ptr), &obj, sizeof obj) && obj && rd(obj + t_field, &cur, sizeof cur) && cur != want && cur >= 10u && cur <= 120u) {
+            uint32_t *p = (uint32_t *)(uintptr_t)(obj + t_field);
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (t_nlog < 8) { t_nlog++; LOG("main: target frame rate %u → %u fps (%s)", cur, want, src); }
+        }
+    }
     for (int r = 0; r < nrow; r++) {
         int k = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (k_locks[k].ptr_off && (!rd((uint64_t)(uintptr_t)(base + k_locks[k].ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet

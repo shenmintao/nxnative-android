@@ -775,6 +775,7 @@ def derive_profile(g, pdir, ver, d, mods):
 
 # ---- Stage reuse: a stage whose inputs are all as at its last successful run keeps its output ----
 def files_under(d):   # (relative path, stat) of every file under d, sorted; [] when it does not exist
+    if os.path.isfile(d): return [(os.path.basename(d), os.stat(d))]
     out, todo = [], [str(d)]
     while todo:
         try: it = os.scandir(todo.pop())
@@ -1400,10 +1401,13 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         raise BuildError('the shader split found no shaders in main or the RomFS: the game keeps them in a form shader_split.py does not read; locate them (docs/agents) and add a reader')
     if provisional:   # a provisional profile takes the tables as they come
         for n in names: shutil.copyfile(tmp / 'tables' / n, g.table(n))
-    else:
+    elif all((g.dir / n).is_file() for n in names):
         # Data rows byte-identical to the profile's = the same game files the tables were built from; if not, stop (the profile's tables are left alone). Only data rows are compared: the header of Engage's profile tables was written by an older shader_split
-        diff = [n for n in names if data_rows((tmp / 'tables' / n).read_bytes()) != data_rows(g.table(n).read_bytes())]
+        diff = [n for n in names if data_rows((tmp / 'tables' / n).read_bytes()) != data_rows((g.dir / n).read_bytes())]
         if diff: raise BuildError(f'the split shader tables differ from game profile {g.id}\'s: {", ".join(diff)} (game files not the versions the profile registers?)')
+    else:   # Switch 2 / table-free profiles keep generated tables beside the shader package
+        tdir = pkg.parent / 'tables'; tdir.mkdir(parents=True, exist_ok=True)
+        for n in names: shutil.copyfile(tmp / 'tables' / n, tdir / n)
     rmtree(kf); swap_in(tmp / 'pkg', pkg); rmtree(tmp)
     note = f'{int(m.group(1)):,} shaders' if m else ''
     if key: kf.write_text(f'{key}\n{note}\n')

@@ -157,6 +157,7 @@ def checks(cfg=None, keys=None):
     out.append(Check('Pillow', _importable('PIL'), 'the app icon from the game\'s icon' if _importable('PIL') else 'missing: the app gets no icon', required=False, fix='pip install pillow'))
     aes = _importable('Crypto.Cipher') or _importable('Cryptodome.Cipher')
     out.append(Check('pycryptodome', aes, 'NSZ / XCZ dumps (porter.dumps)' if aes else 'missing: NSZ / XCZ dumps must be decompressed to NSP / XCI first', required=False, fix='' if aes else 'pip install pycryptodome'))
+    out.append(Check('zbic', _importable('zbic'), 'Switch 2 NSO ZBIC segments (system 22.0.0+)' if _importable('zbic') else 'missing: Switch 2 games using ZBIC NSOs need zbic', required=False, fix='' if _importable('zbic') else 'pip install zbic'))
     out.append(Check('fontTools', _importable('fontTools'), 'the button icons in game text' if _importable('fontTools') else 'missing: button icons in game text draw as "?"', required=False, fix='pip install fonttools'))
     ndk, rev = find_ndk(cfg)
     if not ndk: out.append(Check('Android NDK', False, 'not found', fix=f'Download missing tools, or install NDK {NDK_RELEASE} (developer.android.com/ndk/downloads) and set its folder'))
@@ -180,10 +181,10 @@ def checks(cfg=None, keys=None):
     return out
 
 
-def require(cfg=None, keys=None, adb=False):
+def require(cfg=None, keys=None, adb=False, need_keys=True):
     """The checked tools for a port: {'ndk', 'dotnet', 'adb'}; ToolError naming every missing requirement"""
     rows = checks(cfg, keys)
-    bad = [r for r in rows if not r.ok and (r.required or (adb and r.name == 'adb'))]
+    bad = [r for r in rows if not r.ok and ((r.required and (need_keys or r.name != 'prod.keys')) or (adb and r.name == 'adb'))]
     if bad: raise ToolError('missing requirements: ' + '; '.join(f'{r.name}: {r.detail}' + (f' ({r.fix})' if r.fix else '') for r in bad))
     by = {r.name: r for r in rows}
     return {'ndk': Path(by['Android NDK'].path), 'dotnet': Path(by['.NET SDK'].path), 'adb': Path(by['adb'].path) if by['adb'].ok else None}

@@ -451,4 +451,23 @@ static void clear_tex(const p_clear_tex *c) {
     else { VkClearDepthStencilValue v = {c->c.f[0], c->c.u[1]}; rg.aspectMask = im->aspect; vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &rg); }
     vk_img_barrier_all(cb);
 }
+// NVN2 DLSS evaluation fallback on Android Vulkan: linear blit from the input color subrectangle to the output color subrectangle.
+static void dlss_eval(const p_dlss *p) {
+    const tex_t *src = p->tex[DLSS_COLOR], *dst = p->tex[DLSS_OUTPUT];
+    if (!src || !dst || src->magic != MAGIC('T', 'E', 'X', 0) || dst->magic != MAGIC('T', 'E', 'X', 0)) {
+        VKRED_ONCE(182, "DLSS evaluation missing valid input or output texture: skipped");
+        return;
+    }
+    int iw = p->iw > 0 ? p->iw : (int)src->d.width, ih = p->ih > 0 ? p->ih : (int)src->d.height;
+    int ow = p->ow > 0 ? p->ow : (int)dst->d.width, oh = p->oh > 0 ? p->oh : (int)dst->d.height;
+    static int once;
+    if (!once++) VKLOG("DLSS evaluate: linear blit %dx%d (@%d,%d) -> %dx%d (@%d,%d)",
+                       iw, ih, p->base[DLSS_COLOR][0], p->base[DLSS_COLOR][1], ow, oh, p->base[DLSS_OUTPUT][0], p->base[DLSS_OUTPUT][1]);
+    p_copy_t2t c; memset(&c, 0, sizeof c);
+    c.src = src; c.dst = dst;
+    c.sr = (NVNcopyRegion){p->base[DLSS_COLOR][0], p->base[DLSS_COLOR][1], 0, iw, ih, 1};
+    c.dr = (NVNcopyRegion){p->base[DLSS_OUTPUT][0], p->base[DLSS_OUTPUT][1], 0, ow, oh, 1};
+    c.flags = 1;   // NVN_COPY_FLAGS_LINEAR_FILTER_BIT
+    copy_t2t(&c);
+}
 

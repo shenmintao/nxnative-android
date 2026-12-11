@@ -166,7 +166,7 @@ static void exec_ops(const uint8_t *p) {
             case 5: memcpy(&S.ds, s->bytes, sizeof S.ds); break;
             }
             break; }
-        case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; memset(S.vattr, 0, sizeof S.vattr); for (int i = 0; i < v->n && i < 16; i++) S.vattr[v->first + i] = v->st[i]; break; }
+        case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; memset(S.vattr, 0, sizeof S.vattr); for (int i = 0; i < v->n && v->first + i < 32; i++) S.vattr[v->first + i] = v->st[i]; break; }
         case OP_BIND_VSTREAM: { const p_bind_vstream *v = (const p_bind_vstream *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) S.vstream[v->first + i] = v->st[i]; break; }
         case OP_BIND_VBUF: { const p_bind_vbuf *v = (const p_bind_vbuf *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) S.vbuf[v->first + i] = v->r[i]; break; }
         case OP_BIND_UBO: { const p_bind_buf *b = (const p_bind_buf *)a; if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16 && memcmp(&S.ubo[b->stage][b->index], b, sizeof *b)) { S.ubo[b->stage][b->index] = *b; g_ubo_gen[b->stage]++; } break; }
@@ -214,6 +214,20 @@ static void exec_ops(const uint8_t *p) {
         case OP_TF_BIND: { const p_tf_bind *b = (const p_tf_bind *)a; if (b->index >= 0 && b->index < 4) g_tf[b->index] = *b; break; }
         case OP_TF_STATE: if (!V.has_xfb) VKRED_ONCE(80, "transform feedback: the device has none, its draws write nothing"); tf_state((const p_tf_state *)a); break;
         case OP_VP_SWIZZLE: { const p_vp_swizzle *b = (const p_vp_swizzle *)a; memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
+        case OP_PUSH_CONST: { const p_push_const *r = (const p_push_const *)a;
+            int idx = r->compute != 0;
+            uint8_t *dst = idx ? S.push_cs : S.push_gfx;
+            if ((size_t)r->offset + r->size <= sizeof S.push_gfx && 8 + offsetof(p_push_const, data) + r->size <= h.size) {
+                memcpy(dst + r->offset, r->data, r->size);
+                S.push_gen[idx]++;
+                size_t end = (size_t)r->offset + r->size;
+                if (end > S.push_hi[idx]) S.push_hi[idx] = end;
+            }
+            break; }
+        case OP_DLSS: dlss_eval((const p_dlss *)a); break;
+        case OP_DEPTH_BOUNDS: { const p_depth_bounds *db = (const p_depth_bounds *)a;
+            if (db->on) { static int once; if (!once++) VKLOG("SetDepthBounds [%.3f, %.3f]: ignored on Vulkan backend", db->lo, db->hi); }
+            break; }
         default: VKRED_ONCE(82, "unknown record op %u", h.op); break;
         }
         p += h.size;

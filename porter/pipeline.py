@@ -10,7 +10,7 @@ from pathlib import Path
 from porter import config, datapack, dumps, fpslocker, install, mods, native_tools, paths, prewarm, profiles, product_cache, romfs_pack, toolchain
 from porter.adb import NO_ADB, Adb, AdbError
 from porter.paths import DM, NXNATIVE
-from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, profile_guess, say, trinity, uepak
+from porter.upstream import BuildError, PROG, android_profile, game, nacp, nsp, pack_nup, profile_guess, romfs as rfs, say, trinity, uepak
 
 PY = sys.executable
 # The overlay's font (Port.ui_font)
@@ -247,23 +247,63 @@ def lost_patches(builds, exefs, mods, table=None):
     return out
 
 
+def nup_file(path):
+    """The .nup container to port: path itself if it is a NUP file, else the single .nup in folder when no NSP/XCI/NSZ/XCZ dump sits beside it; None otherwise."""
+    p = Path(path).expanduser().resolve()
+    if p.is_file():
+        return p if pack_nup.is_nup(p) else None
+    if not p.is_dir(): return None
+    if any(f.is_file() and f.suffix.lower()[1:] in dumps.EXTS for f in p.iterdir()): return None
+    nups = [f for f in sorted(p.iterdir()) if f.is_file() and f.suffix.lower() == '.nup' and pack_nup.is_nup(f)]
+    if len(nups) > 1:
+        raise BuildError(f'more than one NUP in {p}: {", ".join(f.name for f in nups)}; pass the .nup file directly')
+    return nups[0] if nups else None
+
+
+def romfs_of(version_dir):
+    """RomFS.img when present in an extracted version directory, else the loose RomFS folder."""
+    d = Path(version_dir)
+    return d / 'RomFS.img' if (d / 'RomFS.img').is_file() else d / 'RomFS'
+
+
 def inspect(folder, keys=None):
-    """What a game folder holds, without extracting anything: the GUI's game card and `porter inspect`. folder: the game's folder, or one dump file (a merged NSP / XCI carries the base
-    game, update and DLC in one file). keys: prod.keys (default: the configured one), which reads the title ID of a dump with neither a ticket nor a [title ID] tag (an untagged cartridge
-    dump) from its NCA headers"""
+    """What a game folder or .nup container holds, without extracting anything: the GUI's game card and `porter inspect`. folder: the game's folder, or one dump/.nup file (a merged NSP / XCI / NUP carries the base
+    game, update and DLC in one file). keys: prod.keys (default: the configured one; not needed for .nup)"""
     p = Path(folder).expanduser().resolve()
-    app, fam = nsp.scan_nsps(p if p.is_dir() else p.parent, dumps.EXTS, keys or config.load().get('keys'), only=None if p.is_dir() else p)
+    nup = nup_file(p)
+    if nup is not None:
+        n = None
+        try:
+            n = pack_nup.Nup(nup)
+            app, base, vers, dlc = pack_nup.scan(n)
+            fam = {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())]}
+            base_name = nup.name
+            updates_info = [{'version': f'v{v}', 'file': f'{nup.name} ({pack_nup.display_label(k) or f"v{v}"})'} for v, k in fam['updates']]
+            dlc_info = [{'title_id': f'{t:016X}', 'file': nup.name} for t, _, _ in fam['dlc']]
+            compressed = []
+        except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
+        finally:
+            if n is not None: n.close()
+    else:
+        app, fam = nsp.scan_nsps(p if p.is_dir() else p.parent, dumps.EXTS, keys or config.load().get('keys'), only=None if p.is_dir() else p)
+        files = [fam['base'], *(f for _, f in fam['updates']), *(f for _, _, f in fam['dlc'])]
+        base_name = fam['base'].name
+        updates_info = [{'version': f'v{v}' if v is not None else None, 'file': f.name} for v, f in fam['updates']]
+        dlc_info = [{'title_id': f'{t:016X}', 'file': f.name} for t, _, f in fam['dlc']]
+        compressed = [f.name for f in files if dumps.compressed(f)]
     g, ap = profiles.by_title(app)
-    files = [fam['base'], *(p for _, p in fam['updates']), *(p for _, _, p in fam['dlc'])]
-    info = dict(title_id=f'{app:016X}', base=fam['base'].name, updates=[{'version': f'v{v}' if v is not None else None, 'file': p.name} for v, p in fam['updates']],
-                dlc=[{'title_id': f'{t:016X}', 'file': p.name} for t, _, p in fam['dlc']], profile=None, android=None, versions=[], pack=None, supported=False, reason='',
-                compressed=[p.name for p in files if dumps.compressed(p)])   # NSZ / XCZ: decompressed during the port into the build folder's tmp/, deleted once extracted
+    info = dict(title_id=f'{app:016X}', base=base_name, updates=updates_info,
+                dlc=dlc_info, profile=None, android=None, versions=[], pack=None, supported=False, reason='',
+                compressed=compressed, nup=nup is not None)
     info['experimental'] = not (g and ap)   # a port can still be tried: porter port --experimental
     if not g:
         info['reason'] = f'no game profile for {app:016X}: this game is not supported yet (an experimental port surveys it and guesses a profile; it may not start)'
         return info
     builds = g.builds()
-    have = nsp.nsp_versions(fam, builds)
+    if nup is not None:
+        have = ({'v0': None} if fam['base'] is not None else {}) | {f'v{v}': k for v, k in fam['updates']}
+    else:
+        have = nsp.nsp_versions(fam, builds)
     pack = max(have, key=nsp.vnum)
     info.update(profile=g.id, name=g.get('name', g.id), versions=sorted(have, key=nsp.vnum), pack=pack,
                 registered={v: b.get('display', '') for v, b in builds.items()}, derived=pack not in builds)
@@ -299,11 +339,17 @@ class Port:
                     say(f'[RED] porter stopped on an error it does not expect; the traceback is in {work / "logs" / "crash.log"} (add it to a bug report)')
                 except OSError: pass
             raise
+        finally:
+            fam = getattr(self, 'fam', None)
+            if isinstance(fam, dict) and fam.get('nup') is not None:
+                try: fam['nup'].close()
+                except Exception: pass
 
     def _run(self):
         o = self.o
         if o.data_mode not in ('embedded', 'external'): raise BuildError('data mode must be embedded or external')
         o.folder = Path(o.folder).expanduser().resolve()
+        self.nup_path = nup_file(o.folder)
         if o.folder.is_file():
             o.dump, o.folder = o.folder, o.folder.parent
         elif not o.folder.is_dir(): raise BuildError(f'not a folder: {o.folder}')
@@ -328,9 +374,12 @@ class Port:
             o.firmware = Path(fw).expanduser().resolve()
             if not o.firmware.is_dir(): raise BuildError(f'--firmware: not a folder: {o.firmware}')
         keys = o.keys or self.cfg.get('keys')
-        if not keys: raise BuildError('no prod.keys: give -k / --keys, or set it once with `porter config keys <path>`')
-        o.keys = Path(keys).expanduser().resolve()
-        try: self.tools = toolchain.require(self.cfg, str(o.keys), adb=o.install)
+        if not self.nup_path:
+            if not keys: raise BuildError('no prod.keys: give -k / --keys, or set it once with `porter config keys <path>`')
+            o.keys = Path(keys).expanduser().resolve()
+        else:
+            o.keys = Path(keys).expanduser().resolve() if keys and Path(keys).is_file() else None
+        try: self.tools = toolchain.require(self.cfg, str(o.keys) if o.keys else None, adb=o.install, need_keys=not bool(self.nup_path))
         except toolchain.ToolError as e: raise BuildError(str(e)) from e
         from porter.texture_target import select
         exe = self.tools.get('adb') or toolchain.find_adb(self.cfg)
@@ -344,7 +393,7 @@ class Port:
 
         try:
             self.inputs()
-            PROG.plan(1 + len(self.versions) + bool(self.fam['dlc']) + bool(o.firmware and self.ap.sysdata) + bool(o.fps60) + bool(o.mods) + 6 + bool(o.install))   # nx_extract, the versions, the DLC, the system data, 60 fps, mods, rewrite / split / Vulkan shaders / host / APK / data, install (unpack adds its own)
+            PROG.plan((0 if self.fam.get('nup') else 1) + len(self.versions) + bool(self.fam['dlc']) + bool(o.firmware and self.ap.sysdata) + bool(o.fps60) + bool(o.mods) + 6 + bool(o.install))
             self.extract()
         finally: self.drop_unpacked()   # a failed run leaves no decompressed dumps behind either
         self.check_graphics()
@@ -370,11 +419,19 @@ class Port:
     def inputs(self):
         o = self.o
         say(f'game folder: {o.folder}')
-        self.app, self.fam = nsp.scan_nsps(o.folder, dumps.EXTS, o.keys, only=getattr(o, 'dump', None))
-        nsp.PROGRAM = getattr(o, 'program', 0) or 0
-        if nsp.PROGRAM:
-            if not 0 < nsp.PROGRAM < 16: raise BuildError(f'--program {nsp.PROGRAM}: a program index is 1 to 15')
-            self.app += nsp.PROGRAM; say(f'program {nsp.PROGRAM} of the application: title ID {self.app:016X}')
+        if self.nup_path:
+            try:
+                n = pack_nup.Nup(self.nup_path)
+                self.app, base, vers, dlc = pack_nup.scan(n, o.program if o.program else None)
+            except (pack_nup.Error, OSError) as e: raise BuildError(str(e)) from e
+            self.fam = {'base': base, 'updates': sorted(vers.items()), 'dlc': [(tid, None, k) for tid, k in sorted(dlc.items())], 'nup': n}
+            nsp.PROGRAM = getattr(o, 'program', 0) or 0
+        else:
+            self.app, self.fam = nsp.scan_nsps(o.folder, dumps.EXTS, o.keys, only=getattr(o, 'dump', None))
+            nsp.PROGRAM = getattr(o, 'program', 0) or 0
+            if nsp.PROGRAM:
+                if not 0 < nsp.PROGRAM < 16: raise BuildError(f'--program {nsp.PROGRAM}: a program index is 1 to 15')
+                self.app += nsp.PROGRAM; say(f'program {nsp.PROGRAM} of the application: title ID {self.app:016X}')
         tid = f'{self.app:016X}'
         self.work = o.folder / f'{tid}_build'
         g, ap = profiles.by_title(self.app)
@@ -393,7 +450,10 @@ class Port:
             else: say("[RED] the profile asks for Mesa's Turnip driver (vulkan_driver turnip), and none was found: the device's own driver is used. "
                       "Give one with --vulkan-driver <libvulkan_freedreno.so>, or porter config turnip <path>")
         builds, need = g.builds(), g.words('shader_versions')
-        have = nsp.nsp_versions(self.fam, builds)
+        if self.fam.get('nup'):
+            have = ({'v0': None} if self.fam['base'] is not None else {}) | {f'v{v}': k for v, k in self.fam['updates']}
+        else:
+            have = nsp.nsp_versions(self.fam, builds)
         self.derived, self.derived_mem, self.lost = '', '', []
         if self.provisional:   # the version the survey saw
             self.pkg_ver = o.version or g.get('package')
@@ -416,6 +476,16 @@ class Port:
         """Stop before extracting when the game folder's drive cannot hold the port: a build folder takes about 1 to 2 times the game files (NEO 7.0 GB of 6.8,
         Viractal 2.7 of 1.4), less what an earlier port left there, plus a margin; an NSZ / XCZ counts as decompressed, and once more for its NSP while it is extracted.
         One dump selected instead of a folder: only it counts — the other dumps in its folder are not being ported"""
+        if hasattr(self, 'fam') and self.fam.get('nup'):
+            n, base = self.fam['nup'], self.fam['base']
+            versions = getattr(self, 'versions', ())
+            game = sum(pack_nup.romfs_bytes(n, self.have[v] or base, base) for v in versions)
+            built = sum(f.stat().st_size for f in self.work.rglob('*') if f.is_file()) if self.work.is_dir() else 0
+            cached = versions and all((self.work / 'extract' / v / 'ExeFS/main').is_file() and (self.work / 'extract' / v / 'RomFS.img').is_file() for v in versions)
+            remaining = 0 if cached else max(0, game + (2 << 30) - built)
+            need, free = remaining + (2 << 30), shutil.disk_usage(self.o.folder).free
+            if free < need: raise BuildError(f'not enough disk space on {self.o.folder.anchor}: the port needs about {need / 2**30:.1f} GB more, {free / 2**30:.1f} GB is free')
+            return
         dump = getattr(self.o, 'dump', None)
         if dump is not None: files = [dump]
         elif hasattr(self, 'fam'): files = list({self.fam['base'], *(self.have[v] for v in self.versions if self.have[v]), *(p for _, _, p in self.fam['dlc'])})
@@ -462,11 +532,78 @@ class Port:
         g = game.load(tid)
         return g, android_profile.AndroidProfile(g)
 
-    # ---- extract: nx_extract, each version the shaders come from, the DLC ----
+    # ---- extract: nx_extract or NUP unpack, each version the shaders come from, the DLC ----
     def extract(self):
         o, g = self.o, self.g
-        picks = nsp.pick_nsps(self.fam, self.have, self.versions)
         ex = self.work / 'extract'; ex.mkdir(parents=True, exist_ok=True)
+        if n := self.fam.get('nup'):
+            base = self.fam['base']
+            self.dirs = {}
+            for ver in self.versions:
+                k = self.have[ver] or base
+                dst = ex / ver; part = dst / 'RomFS.img.part'
+                def poll(p=part):
+                    try: return {'done': p.stat().st_size}
+                    except OSError: return None
+                PROG.stage(f'unpack {ver}', poll=poll, unit='B', total=pack_nup.romfs_bytes(n, k, base), est=True)
+                try:
+                    how = pack_nup.pack_version(n, k, base, self.app, dst, say=lambda s: None, step=lambda s: PROG.set(step=s), note=say)
+                except pack_nup.Error as e: raise BuildError(str(e)) from e
+                PROG.end(how)
+                self.dirs[ver] = dst
+            for d in self.dirs.values(): nsp.require_64bit(d / 'ExeFS', f'{g.get("name", g.id)} ({g.id})')
+            bad = [] if self.derived else [f'{v}: {x}' for v in self.versions for x in nsp.build_mismatch(self.dirs[v], v, g)]
+            if bad and self.provisional: raise BuildError(f'not the builds the provisional profile registers: {"; ".join(bad)}')
+            if bad:
+                self.derived = f'not the builds game profile {g.id} registers: {"; ".join(bad)}'
+                say(f'{self.derived}: packing {self.pkg_ver} from a profile derived from it')
+                self.versions, self.dirs = [self.pkg_ver], {self.pkg_ver: self.dirs[self.pkg_ver]}
+            self.game = self.dirs[self.pkg_ver]
+            nsp.rmtree(self.work / 'profile-mem')
+            if self.derived:
+                pdir = self.work / 'profile-derived'
+                disp = nsp.derive_profile(g, pdir / g.id, self.pkg_ver, self.game, g.words('modules'))
+                other = self.pkg_ver not in g.builds() or bool(nsp.build_mismatch(self.game, self.pkg_ver, g))
+                gb = self.o.alias_headroom if self.o.alias_headroom is not None else (ALIAS_HEADROOM >> 30 if other else 0)
+                if grown := alias_headroom(pdir / g.id / 'game.tsv', gb):
+                    self.derived_mem = f'its alias region has {gb} GB of headroom over the tested build\'s (mem_alias {grown[0]:#x} → {grown[1]:#x}); {ALIAS_HINT}'
+                    say(f'derived game profile: {self.derived_mem}' + ('' if self.o.alias_headroom is None else ' (--alias-headroom)'))
+                if grown := stack_headroom(pdir / g.id / 'game.tsv', self.o.stack_headroom): say(f'stack region: mem_stack {grown[0]:#x} → {grown[1]:#x} (+{self.o.stack_headroom} GB, --stack-headroom)')
+                self.use_profile_dir(pdir, first=True)
+                self.g = game.load(g.id); self.ap = android_profile.AndroidProfile(self.g)
+                say(f'derived game profile for {self.pkg_ver} ({disp}): {self.g.dir}')
+                self.lost = [f'{x}: the port may fail where they are needed; register them for this build (dm/tools/nso_fnmap.py carries addresses over) or port a version the '
+                             f'profile registers' for x in lost_patches(g.builds(), self.game / 'ExeFS', g.words('modules'))]
+                for x in self.lost: say(f'[RED] {x}')
+            else: self.mem_profile()
+            if self.fam['dlc']:
+                PROG.stage('unpack DLC')
+                aoc_dir = self.work / 'aoc'; aoc_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    n_dlc = pack_nup.pack_aoc(n, {t: k for t, _, k in self.fam['dlc']}, self.app, aoc_dir, self.game / 'control.nacp', say=lambda s: None, note=say)
+                except pack_nup.Error as e: raise BuildError(str(e)) from e
+                self.aoc = aoc_dir if n_dlc else None
+                PROG.end(f'{n_dlc} DLC')
+            else:
+                self.aoc = None
+            self.sysdata = None
+            if self.ap.sysdata and not self.o.firmware:
+                say(f'[RED] {sysdata_no_firmware(self.g.get("name", self.g.id), self.ap.sysdata)}')
+            self.base = self.dirs[self.versions[0]]
+            k_pack = self.have[self.pkg_ver] or base
+            self.app_name = o.app_name or nacp.name(self.base / 'control.nacp') or self.g.get('name', self.g.id)
+            self.display = nacp.version(self.game / 'control.nacp') or nacp.version(self.base / 'control.nacp') or pack_nup.display_label(k_pack) or '1.0'
+            lang_in = o.language or self.cfg.get('language')
+            self.languages = nacp.languages(self.game / 'control.nacp') or nacp.languages(self.base / 'control.nacp')
+            if lang_in and lang_in.strip().lower() == 'system':
+                self.lang = 'system'
+            else:
+                want = nsp.language_code(lang_in) if lang_in else 'en-US'
+                if not want: raise BuildError(f'unknown game language {lang_in!r}')
+                self.lang = nsp.game_language(want, bool(lang_in), self.languages)
+            say(f'app: {self.app_name} {self.display} ({self.package}), game language {self.lang}')
+            return
+        picks = nsp.pick_nsps(self.fam, self.have, self.versions)
         need = sum(dumps.size(p) * (2 if dumps.compressed(p) else 1) for p in {p for b, u in picks.values() for p in (b, u) if p}) / 2**30 + 6
         if nsp.free_gb(self.work) < need and not all((ex / v).exists() for v in self.versions): raise BuildError(f'less than {need:.0f} GB free on the volume of {self.work}')
         # NSZ / XCZ: only what a stage will read is decompressed, all in one stage before nx_extract runs (a version nsp.extract reuses reads nothing)
@@ -589,7 +726,8 @@ class Port:
 
     def check_graphics(self):
         """Check graphics support and device requirements for shader preparation before rewriting or compiling."""
-        src = profile_guess.build_sources(self.game / 'ExeFS', self.game / 'RomFS', self.g.words('modules'))
+        rom = romfs_of(self.game)
+        src = profile_guess.build_sources(self.game / 'ExeFS', rom, self.g.words('modules'))
         gfx = src['graphics'][0]
         # OpenGL ES: the device's own GL driver runs it (dm/android/gl_android.c); no shaders to translate, the game compiles its GLSL ES at run time
         self.gl = gfx == 'gl'
@@ -598,7 +736,11 @@ class Port:
         import ue3
         self.ue3_packages = {}
         for v in self.versions:
-            try: self.ue3_packages[v] = list(ue3.packages(self.dirs[v] / 'RomFS'))
+            vrom = romfs_of(self.dirs[v])
+            if vrom.is_file():
+                self.ue3_packages[v] = []
+                continue
+            try: self.ue3_packages[v] = list(ue3.packages(vrom))
             except ValueError as e: raise BuildError(f'{v}: invalid UE3 package: {e}') from e
         self.ue3_why = 'UE3 packages need the game decoder' if any(self.ue3_packages.values()) else ''
         # Game Freak's GFPAKs and Trinity packs with Oodle entries: the game's own decoder, in the Mac host this repository builds when the port runs on a Mac (mac_oodle, no
@@ -1152,9 +1294,11 @@ class Port:
             if getattr(self, 'glslc_why', ''): self.device_glslc()
             if getattr(self, 'uel_why', ''): self.device_ue_legacy()   # legacy Unreal paks with LZ5 blocks (ue_legacy_decode device), decoded on the device into <version dir>/ue_legacy
             if getattr(self, "ue_why", ""): self.device_ue()   # Unreal's shader code archives, decoded on the device into <version dir>/ue_shaders before the split reads them
-            nsp.split_shaders(PY, NXNATIVE, [self.dirs[v] / 'RomFS' for v in sv], [self.dirs[v] / 'ExeFS/main' for v in sv], pkg, self.env, self.logs, self.g, bool(self.derived or self.provisional),
+            nsp.split_shaders(PY, NXNATIVE, [romfs_of(self.dirs[v]) for v in sv], [self.dirs[v] / 'ExeFS/main' for v in sv], pkg, self.env, self.logs, self.g, bool(self.derived or self.provisional),
                                oodle=((self.mac_oodle if getattr(self, 'oodle_mac', False) else self.device_oodle) if getattr(self, 'oodle_why', '') else None),   # Oodle-compressed archives: the game's own decoder, in the Mac host on a Mac and on the device otherwise
                                aoc=self.aoc)   # DLC with shaders of its own (Xenoblade Chronicles 3's archives)
+            if (pkg.parent / 'tables' / 'shader_map.tsv').is_file():
+                self.env['DM_SHADER_TABLES'] = os.environ['DM_SHADER_TABLES'] = str(pkg.parent / 'tables')
         finally: self.device_oodle_end()
         self.dmsv = self.aw / 'shaders.dmsv'; kf = self.aw / 'shaders.dmsv.key'; cap = self.aw / 'captured_shaders'
         PROG.stage('Vulkan shaders', step='building the translator')
@@ -1319,14 +1463,15 @@ class Port:
             texture_files['textures.astc'] = sidecar
         data_mode = getattr(self.o, 'data_mode', 'external')
         dst = self.aw / 'apk-data' if data_mode == 'embedded' else self.o.out / f'{app_stem(self.g, self.app_name)}-data'
-        romfs, zenv = self.game / 'RomFS', []
+        romfs, zenv = romfs_of(self.game), []
+        romfs_programs = self.game / 'romfs_programs' if (self.game / 'romfs_programs').is_dir() else None
         if getattr(self.ap, 'romfs_zstd', False) and romfs.is_dir():
             PROG.set(step='compressing the RomFS', done=0, total=1, unit='B')
             nf, npk, raw, out = romfs_pack.pack_tree(romfs, self.aw / 'romfs_zstd' / self.pkg_ver, self.o.jobs, progress=lambda d, t: PROG.set(step='compressing the RomFS', done=d, total=t, unit='B'))
             say(f'RomFS compressed: {npk:,} of {nf:,} files packed, {raw / 2**30:.1f} GB → {out / 2**30:.1f} GB on the device')
             romfs, zenv = self.aw / 'romfs_zstd' / self.pkg_ver, ['DM_ROMFS_ZSTD=1']
         man = datapack.build(dst, profile=self.ap, version=self.pkg_ver, display=self.display, patched=self.patched, romfs=romfs, shaders=self.dmsv,
-                             aoc=self.aoc, sysdata=getattr(self, 'sysdata', None), romfs_mods=getattr(self, 'mod_romfs', []), language=self.lang, languages=getattr(self, 'languages', ()), package=self.package,
+                             aoc=self.aoc, sysdata=getattr(self, 'sysdata', None), romfs_mods=getattr(self, 'mod_romfs', []), romfs_programs=romfs_programs, language=self.lang, languages=getattr(self, 'languages', ()), package=self.package,
                              env=self.fps_env + font_env + zenv + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else [])
                              + (['DM_MENU_BUTTON=0'] if self.o.no_menu_button else []) + ([f'DM_PRESENT_ASPECT={self.o.aspect}'] if self.o.aspect else [])
                              + ([f'DM_VK_DRIVER={driver_lib_name(self.o.vulkan_driver)}'] if self.o.vulkan_driver else []), settings=TOUCH_SETTINGS if self.o.touch else None,

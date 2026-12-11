@@ -1558,7 +1558,7 @@ struct vksub {
     int ncq;          // timestamp counter queries used in this submission (g_cq)
     scratch_blk *blk; int nblk, capblk;
     VkDescriptorPool *dp; int ndp, capdp, dp_cur;
-    uint32_t dp_used[9], dp_sets; int dp_counted; int no_ts;   // what pool dp_cur has given out (vk_alloc_set)
+    uint32_t dp_used[10], dp_sets; int dp_counted; int no_ts;   // what pool dp_cur has given out (vk_alloc_set)
     dfree_t *df; int ndf, capdf;
     post_op *post; int npost, cappost;
     struct { uint64_t lo, hi; } gw[64]; int ngw, readback_ranges;   // GPU writes into pool memory in this submission (sub_gpu_wrote), for pools_copy_back: nearby ones merged, and once full each joins the nearest
@@ -1716,7 +1716,7 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     }
     free(df);
     for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
-    for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
+    if (s->dp_counted >= 0) for (int i = 0; i <= s->dp_cur && i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
     // command memory and map it again as the next submission grew (ioctl, mmap and munmap): in Xenoblade Chronicles 3's battles the submission's start took 21%
@@ -1788,7 +1788,10 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
 // The deferred frees have a lock of their own: the replay thread adds to its slot's list while it records (holding g_sub_lock for the whole submission), and a game
 // thread that finalizes a pool (nvnMemoryPoolFinalize → mtl_pool_del) adds to the same list without g_sub_lock. Unlocked, two first adds to a recycled slot crashed
 // Animal Crossing: New Horizons' release build (SIGSEGV in df_add: one thread had set capdf, the other wrote through the df still NULL). g_df_mu is above slot_recycle
+static uint64_t g_obj_gen = 1;
+uint64_t vk_obj_gen(void) { return __atomic_load_n(&g_obj_gen, __ATOMIC_ACQUIRE); }
 static void df_add(int kind, void *a, void *b) {
+    __atomic_add_fetch(&g_obj_gen, 1, __ATOMIC_RELEASE);
     // DM_VK_X_LEAK=<mask> (live, debugging): the kinds whose bit is set (1 buffers, 2 images, 4 image views, 8 buffer views, 16 images in a block's slot) are never destroyed,
     // so no handle value is used twice (a cache keyed by a handle cannot meet a new object at an old address). Memory grows: for A/B runs only
     { const char *e = getenv("DM_VK_X_LEAK"); if (e && (atoi(e) >> kind & 1)) { static int n; if (!n++) VKLOG("[RED] DM_VK_X_LEAK=%s: freed Vulkan objects of those kinds are leaked", e); return; } }
@@ -1853,38 +1856,99 @@ void vk_defer_free_bview(VkBufferView v) { df_add(3, (void *)v, NULL); }
 // Descriptor pools: the allocator counts what each set takes and moves to a new pool before any count runs out. Adreno's driver does not refuse an
 // allocation past a pool's sizes: it succeeds and the submission then fails as a whole at vkEndCommandBuffer (VK_ERROR_OUT_OF_HOST_MEMORY; NEO's
 // handheld frames with 32-slot texture arrays crossed the old 8192 combined-sampler limit at about the 712th draw)
-enum { DP_SETS = 4096 };
-static const uint32_t DP_CAP[9] = {[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC] = 16384, [VK_DESCRIPTOR_TYPE_SAMPLER] = 1024, [VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER] = 65536, [VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE] = 1024,
+enum { DP_SETS = 4096, VK_NDT = 10 };
+static const uint32_t DP_CAP[VK_NDT] = {[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC] = 16384, [VK_DESCRIPTOR_TYPE_SAMPLER] = 1024, [VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER] = 65536, [VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE] = 1024,
     [VK_DESCRIPTOR_TYPE_STORAGE_IMAGE] = 2048, [VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER] = 4096, [VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER] = 2048,
-    [VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = 32768, [VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] = 4096};
+    [VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] = 32768, [VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] = 4096, [VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC] = 8192};
 static nvn_hmap g_dsl_need = {.klen = sizeof(VkDescriptorSetLayout)}; static pthread_mutex_t g_dsl_mu = PTHREAD_MUTEX_INITIALIZER;
 void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n) {   // what one set of this layout takes, by type
-    uint32_t *need = calloc(9, sizeof *need);
-    for (uint32_t i = 0; i < n; i++) if ((uint32_t)b[i].descriptorType < 9) need[b[i].descriptorType] += b[i].descriptorCount;
+    uint32_t *need = calloc(VK_NDT, sizeof *need);
+    for (uint32_t i = 0; i < n; i++) if ((uint32_t)b[i].descriptorType < VK_NDT) need[b[i].descriptorType] += b[i].descriptorCount;
     pthread_mutex_lock(&g_dsl_mu); uint32_t *old = nvn_hm_put(&g_dsl_need, &l, need); pthread_mutex_unlock(&g_dsl_mu);
     free(old);   // (a non-dispatchable handle may be the same value for two identical layouts: the counts are the same, the older array goes)
 }
-VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
-    vksub_t *s = cur();
+typedef struct { VkDescriptorPool *dp; int ndp, capdp, cur, counted; uint32_t used[VK_NDT], sets; } vk_dpools;
+static VkDescriptorSet dp_alloc_from(vk_dpools *d, VkDescriptorSetLayout l) {
     pthread_mutex_lock(&g_dsl_mu); const uint32_t *need = nvn_hm_get(&g_dsl_need, &l); pthread_mutex_unlock(&g_dsl_mu);
     for (;;) {
-        if (s->dp_cur == s->ndp) {
-            VkDescriptorPoolSize sz[9]; uint32_t nz = 0;
-            for (int t = 0; t < 9; t++) if (DP_CAP[t]) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, DP_CAP[t]};
+        if (d->cur == d->ndp) {
+            VkDescriptorPoolSize sz[VK_NDT]; uint32_t nz = 0;
+            for (int t = 0; t < VK_NDT; t++) if (DP_CAP[t]) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, DP_CAP[t]};
             VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, DP_SETS, nz, sz};
-            if (s->ndp == s->capdp) { s->capdp = s->capdp ? 2 * s->capdp : 4; s->dp = realloc(s->dp, s->capdp * sizeof *s->dp); }
-            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &s->dp[s->ndp++]));
+            if (d->ndp == d->capdp) { d->capdp = d->capdp ? 2 * d->capdp : 4; d->dp = realloc(d->dp, (size_t)d->capdp * sizeof *d->dp); }
+            VKCHK(vkCreateDescriptorPool(V.dev, &pi, NULL, &d->dp[d->ndp++]));
         }
-        if (s->dp_cur != s->dp_counted) { memset(s->dp_used, 0, sizeof s->dp_used); s->dp_sets = 0; s->dp_counted = s->dp_cur; }
-        int fits = s->dp_sets < DP_SETS;
-        if (need) for (int t = 0; t < 9 && fits; t++) if (need[t] && s->dp_used[t] + need[t] > DP_CAP[t]) fits = 0;
-        if (!fits) { s->dp_cur++; continue; }
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, s->dp[s->dp_cur], 1, &l};
+        if (d->cur != d->counted) { memset(d->used, 0, sizeof d->used); d->sets = 0; d->counted = d->cur; }
+        int fits = d->sets < DP_SETS;
+        if (need) for (int t = 0; t < VK_NDT && fits; t++) if (need[t] && d->used[t] + need[t] > DP_CAP[t]) fits = 0;
+        if (!fits) { d->cur++; continue; }
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, d->dp[d->cur], 1, &l};
         VkDescriptorSet set; VkResult r = vkAllocateDescriptorSets(V.dev, &ai, &set);
-        if (r == VK_SUCCESS) { s->dp_sets++; if (need) for (int t = 0; t < 9; t++) s->dp_used[t] += need[t]; return set; }
+        if (r == VK_SUCCESS) { d->sets++; if (need) for (int t = 0; t < VK_NDT; t++) d->used[t] += need[t]; return set; }
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) die("[vk] vkAllocateDescriptorSets: %d", r);
-        s->dp_cur++;
+        d->cur++;
     }
+}
+VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l) {
+    vksub_t *s = cur();
+    vk_dpools d = {s->dp, s->ndp, s->capdp, s->dp_cur, s->dp_counted, {0}, s->dp_sets};
+    memcpy(d.used, s->dp_used, sizeof d.used);
+    VkDescriptorSet set = dp_alloc_from(&d, l);
+    s->dp = d.dp; s->ndp = d.ndp; s->capdp = d.capdp; s->dp_cur = d.cur; s->dp_counted = d.counted; s->dp_sets = d.sets;
+    memcpy(s->dp_used, d.used, sizeof s->dp_used);
+    return set;
+}
+// Cross-submit descriptor set cache (ported from shirai91/nx2android PR #88 gfx_vk_desc.c, with full key verification):
+// keeps descriptor sets alive across submissions while their referenced buffers/views remain live (vk_obj_gen), reusing sets whose last use the GPU has completed.
+static vk_dpools g_kept = {.counted = -1};
+enum { XSETC = 8192, XSETW = 4 };
+typedef struct { uint64_t h, fence, gen; VkDescriptorSetLayout l; VkDescriptorSet set; uint64_t *key; size_t n, cap; } xsetc_t;
+static xsetc_t g_xsetc[XSETC];
+static nvn_hmap g_setfree = {.klen = sizeof(VkDescriptorSetLayout)};
+typedef struct { VkDescriptorSet *v; int n, cap; } setfree_t;
+static uint64_t g_nkept;
+VkDescriptorSet vk_set_find(uint64_t h, VkDescriptorSetLayout l, const uint64_t *key, size_t nk) {
+    xsetc_t *e = &g_xsetc[(h % XSETC) & ~(uint64_t)(XSETW - 1)]; uint64_t gen = vk_obj_gen();
+    for (int i = 0; i < XSETW; i++) {
+        if (e[i].set && e[i].h == h && e[i].l == l && e[i].gen == gen && e[i].n == nk && !memcmp(e[i].key, key, nk * sizeof *key)) {
+            e[i].fence = g_fence + 1; return e[i].set;
+        }
+    }
+    return VK_NULL_HANDLE;
+}
+VkDescriptorSet vk_set_new(uint64_t h, VkDescriptorSetLayout l, const uint64_t *key, size_t nk) {
+    xsetc_t *e = &g_xsetc[(h % XSETC) & ~(uint64_t)(XSETW - 1)], *v = NULL; uint64_t done = vk_fence_done(), gen = vk_obj_gen();
+    for (int i = 0; i < XSETW; i++) {
+        if (!e[i].set) { v = &e[i]; break; }
+        if (e[i].fence <= done) {
+            if (!v || (e[i].gen != gen && v->gen == gen) || ((e[i].gen != gen) == (v->gen != gen) && e[i].fence < v->fence)) v = &e[i];
+        }
+    }
+    if (!v || g_nkept > 4 * XSETC) return vk_alloc_set(l);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (v->set) {
+        if (v->l == l) set = v->set;
+        else {
+            setfree_t *f = nvn_hm_get(&g_setfree, &v->l);
+            if (!f) { f = calloc(1, sizeof *f); nvn_hm_put(&g_setfree, &v->l, f); }
+            if (f->n == f->cap) { f->cap = f->cap ? 2 * f->cap : 16; f->v = realloc(f->v, sizeof *f->v * (size_t)f->cap); }
+            f->v[f->n++] = v->set;
+        }
+    }
+    if (!set) {
+        setfree_t *f = nvn_hm_get(&g_setfree, &l);
+        if (f && f->n) set = f->v[--f->n];
+        else { set = dp_alloc_from(&g_kept, l); g_nkept++; }
+    }
+    if (nk > v->cap) { uint64_t *nkbuf = realloc(v->key, nk * sizeof *nkbuf); if (!nkbuf) return vk_alloc_set(l); v->key = nkbuf; v->cap = nk; }
+    memcpy(v->key, key, nk * sizeof *key);
+    v->h = h; v->fence = g_fence + 1; v->gen = gen; v->l = l; v->set = set; v->n = nk;
+    return set;
+}
+VkDescriptorSet vk_empty_set(VkDescriptorSetLayout l) {
+    static VkDescriptorSetLayout el; static VkDescriptorSet es;
+    if (l != el) { el = l; es = dp_alloc_from(&g_kept, l); }
+    return es;
 }
 
 // ---------------- submissions: begin, CPU-visible effects, commit ----------------
@@ -2442,6 +2506,36 @@ fail_cleanup:
 // until it has, a CPU read of that memory (vk_ubd_read: a shadow, a handle in a uniform buffer) may see the bytes from before them or after them
 typedef struct { uint64_t lo, hi, fence; } gpuw_t;
 static gpuw_t *g_gw; static size_t g_ngw, g_cgw; uint64_t g_ubd_racy;
+// 512-bit 64 KB-page bloom filter over live entries in g_gw[] (fence > done):
+// avoids scanning hundreds of compute SSBO writes on every CPU UBO handle read when their pages do not overlap.
+static uint64_t g_gw_mask[8], g_gw_mask_all, g_gw_mask_done;
+static inline void gw_mask_add(uint64_t lo, uint64_t hi, uint64_t f) {
+    if (hi <= lo || hi - lo > (16ull << 20)) { if (f > g_gw_mask_all) g_gw_mask_all = f; return; }
+    uint64_t p0 = lo >> 16, p1 = (hi - 1) >> 16;
+    for (uint64_t p = p0; p <= p1; p++) g_gw_mask[(p & 511) >> 6] |= 1ull << (p & 63);
+}
+static void gw_mask_sync(uint64_t done) {
+    if (done <= g_gw_mask_done) return;
+    if (g_ngw && g_gw[0].fence <= done) {
+        size_t o = 0;
+        for (size_t i = 0; i < g_ngw; i++) if (g_gw[i].fence > done) g_gw[o++] = g_gw[i];
+        g_ngw = o;
+    }
+    memset(g_gw_mask, 0, sizeof g_gw_mask);
+    if (g_gw_mask_all <= done) g_gw_mask_all = 0;
+    for (size_t i = 0; i < g_ngw; i++) gw_mask_add(g_gw[i].lo, g_gw[i].hi, g_gw[i].fence);
+    g_gw_mask_done = done;
+}
+static inline int gw_mask_maybe_hit(uint64_t a, uint64_t n, uint64_t done) {
+    if (done > g_gw_mask_done) gw_mask_sync(done);
+    if (!g_ngw) return 0;
+    if (g_gw_mask_all > done || n > (16ull << 20)) return 1;
+    uint64_t p0 = a >> 16, p1 = (a + n - 1) >> 16;
+    if (p0 == p1) return (int)((g_gw_mask[(p0 & 511) >> 6] >> (p0 & 63)) & 1);
+    for (uint64_t p = p0; p <= p1; p++) if ((g_gw_mask[(p & 511) >> 6] >> (p & 63)) & 1) return 1;
+    return 0;
+}
+int vk_ubd_empty(void) { return !g_nubd && !g_ninfl; }
 int g_vk_cpu_ready = 1;   // refreshed by replay at each submission (DM_VK_CPU_READY)
 static void (*g_tp_hook)(uint64_t a, uint64_t n, uint64_t fence, const void *pc);   // DM_VK_X_TBUF_PROBE (below vk_ubd_read): set once it watches a table
 static void (*g_tw_hook)(uint64_t a, uint64_t n, uint64_t fence, const void *pc);   // vk_tbuf_land (below vk_ubd_read): set once a buffer texture is read from a copy (#707)
@@ -2460,8 +2554,8 @@ static int gpu_physical_range(uint64_t *a, uint64_t n) {
 }
 void vk_gpu_wrote(uint64_t a, uint64_t n) {
     if (!n || a > UINT64_MAX - n) return;
-    if (!gpu_physical_range(&a, n)) { vk_readback_unknown(); return; }   // a fragmented sparse write cannot be narrowed to one physical interval
     uint64_t f = g_fence + 1;
+    if (!gpu_physical_range(&a, n)) { if (f > g_gw_mask_all) g_gw_mask_all = f; vk_readback_unknown(); return; }   // a fragmented sparse write cannot be narrowed to one physical interval
     if (g_tp_hook) g_tp_hook(a, n, f, __builtin_return_address(0));
     if (g_tw_hook) g_tw_hook(a, n, f, NULL);
     for (size_t i = g_ngw; i-- > 0 && g_gw[i].fence == f;) if (g_gw[i].lo <= a && a + n <= g_gw[i].hi) return;
@@ -2480,6 +2574,7 @@ void vk_gpu_wrote(uint64_t a, uint64_t n) {
         g_gw = next; g_cgw = capacity;
     }
     g_gw[g_ngw++] = (gpuw_t){a, a + n, f};
+    gw_mask_add(a, a + n, f);
     sub_gpu_wrote(a, n);
     vk_cross_invalidate(a, n);
 }
@@ -2491,6 +2586,7 @@ int vk_gpu_pending(uint64_t a, uint64_t n) {
         for (size_t i = g_ngw; i-- > 0 && g_gw[i].fence > done;) return 1;
         return 0;
     }
+    if (!gw_mask_maybe_hit(a, n, done)) return 0;
     for (size_t i = g_ngw; i-- > 0 && g_gw[i].fence > done;) if (g_gw[i].lo < a + n && a < g_gw[i].hi) return 1;
     return 0;
 }
@@ -2501,7 +2597,7 @@ int vk_gpu_pending(uint64_t a, uint64_t n) {
 // them first), so they are the donor's later cpu_known ranges. Fills and
 // already-landed updates conservatively retain the GPU wait on this backend.
 void vk_cpu_ready(uint64_t a, uint64_t n) {
-    if (!g_vk_cpu_ready || !n || a > UINT64_MAX - n) return;
+    if (!g_vk_cpu_ready || !n || a > UINT64_MAX - n || !g_ngw) return;
     uint64_t guest_a = a;
     int mapped = gpu_physical_range(&a, n);
     uint64_t done = vk_fence_done();
@@ -2514,6 +2610,7 @@ void vk_cpu_ready(uint64_t a, uint64_t n) {
         }
         return;
     }
+    if (!gw_mask_maybe_hit(a, n, done)) return;
     // Appends and compaction preserve fence order. Only the live suffix matters;
     // waiting for its newest uncovered overlap also completes every older one.
     for (size_t i = g_ngw; i-- > 0 && g_gw[i].fence > done;) {
@@ -2820,7 +2917,7 @@ void mtl_exec_rest(const uint64_t *h, int n) { (void)h; (void)n; }
 typedef struct cpend { uint64_t fence, frame; post_op *ops; int n; int slot, rslot; int npass; pass_meta pmeta[PASSQ]; struct cpend *next; } cpend;
 static cpend *g_ch, *g_ct; static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_ccv = PTHREAD_COND_INITIALIZER;
 uint64_t guest_ns(void);
-static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; } return g * DM_GAME_GPU_TICK_NUM / 625; }   // profile gpu_tick_rate: 19.2 MHz (12 per 625 ns) or 614.4 MHz (384)
+static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; } return nvn_timestamp_ns ? g : g * DM_GAME_GPU_TICK_NUM / 625; }   // profile gpu_tick_rate: 19.2 MHz, 614.4 MHz, or raw ns on Switch 2 (NVN2)
 // GPU time per NVN frame (the sum of its submissions' timestamp spans), for the timing line's GPU column: the frame a submission belongs to is the one being replayed
 static uint64_t g_cur_frame, g_frame_gpu[64], g_frame_gpu_of[64];
 void mtl_set_frame(uint64_t f) { __atomic_store_n(&g_cur_frame, f, __ATOMIC_RELAXED); }
@@ -2893,8 +2990,10 @@ static void *completion_main(void *a) {
         // wrap (a driver with fewer valid timestamp bits) and slow drift; a report then never lands past the guest clock.
         static uint64_t g_ts_o; static int g_ts_set; uint64_t ts_end = now;
         if (tend) {
-            uint64_t qe = (uint64_t)((double)tend * V.props.limits.timestampPeriod * DM_GAME_GPU_TICK_NUM / 625);   // GPU ticks → NVN ticks, the guest's 625/12 ns unit (625/384 with gpu_tick_rate 614.4)
-            if (!g_ts_set || g_ts_o + qe > now || now - (g_ts_o + qe) > 100000000ull * DM_GAME_GPU_TICK_NUM / 625) { g_ts_o = now - qe; g_ts_set = 1; }   // 100 ms in NVN ticks
+            double scale = nvn_timestamp_ns ? 1.0 : (double)DM_GAME_GPU_TICK_NUM / 625.0;
+            uint64_t qe = (uint64_t)((double)tend * V.props.limits.timestampPeriod * scale);
+            uint64_t lead_lim = nvn_timestamp_ns ? 100000000ull : 100000000ull * DM_GAME_GPU_TICK_NUM / 625;
+            if (!g_ts_set || g_ts_o + qe > now || now - (g_ts_o + qe) > lead_lim) { g_ts_o = now - qe; g_ts_set = 1; }   // 100 ms in NVN ticks
             ts_end = g_ts_o + qe;
         }
         for (int i = 0; i < c->n; i++) {
@@ -2910,8 +3009,10 @@ static void *completion_main(void *a) {
             // that difference (the completion thread drains several submissions in one burst), so Unreal's automatic resolution read 17 ms of a
             // frame that took 33 ms and raised the resolution. A report without a usable query takes the submission's end on the same map.
             uint64_t ts = ts_end, tq = 0;
-            if (o->q >= 0 && tend && vkGetQueryPoolResults(V.dev, g_cq, (uint32_t)o->q, 1, 8, &tq, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tq && tq <= tend)
-                ts = g_ts_o + (uint64_t)((double)tq * V.props.limits.timestampPeriod * DM_GAME_GPU_TICK_NUM / 625);
+            if (o->q >= 0 && tend && vkGetQueryPoolResults(V.dev, g_cq, (uint32_t)o->q, 1, 8, &tq, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tq && tq <= tend) {
+                double scale = nvn_timestamp_ns ? 1.0 : (double)DM_GAME_GPU_TICK_NUM / 625.0;
+                ts = g_ts_o + (uint64_t)((double)tq * V.props.limits.timestampPeriod * scale);
+            }
             // render_cond: a timestamp report's counter field is 0, as on the GPU (gfx_vk_exec.c render_cond evaluates conditions on it)
             uint64_t rec[2] = {o->type == 0 || o->type == 0x10 ? (DM_GAME_RENDER_COND ? 0 : ts) : o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? (1u << 20) : 0, ts}; memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
         }

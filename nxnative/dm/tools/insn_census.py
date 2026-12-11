@@ -6,22 +6,15 @@ Linear sweep over text, leaving out the data blocks patch_nso.py leaves alone (n
 Usage: insn_census.py <module.nso> [--sites <tsv out>]"""
 import collections, os, struct, sys
 import re
-import capstone, lz4.block
+import capstone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import nso_code
+import nso, nso_code
 
 X18 = re.compile(r'\b[xw]18\b')   # not '#0x18' immediates
 
 def image_of(path):   # (text segment offset, text size, the image of all three segments)
-    d = open(path, 'rb').read()
-    flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]
-    csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4.block.decompress(raw, uncompressed_size=sz) if flags >> i & 1 else raw
-    return segs[0][1], segs[0][2], img
+    m = nso.load(open(path, 'rb').read(), path)
+    return m.segments[0][0], m.text_end, m.image
 
 def main():
     path = sys.argv[1]; sites_out = sys.argv[sys.argv.index('--sites') + 1] if '--sites' in sys.argv else None

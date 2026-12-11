@@ -6,9 +6,6 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
 {
     class Operand
     {
-        // Android's shader builder opts in per profile; off preserves other games and iOS behavior.
-        internal static readonly bool CbufBounds = Environment.GetEnvironmentVariable("DM_SHADER_CBUF_BOUNDS") == "1";
-
         private const int CbufSlotBits = 5;
         private const int CbufSlotLsb = 32 - CbufSlotBits;
         private const int CbufSlotMask = (1 << CbufSlotBits) - 1;
@@ -51,6 +48,12 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
 
         private static int PackCbufInfo(int slot, int offset)
         {
+            // nxnative: an offset that does not fit would change the slot (ConstantFolding reads 0 past the bank instead)
+            if ((uint)offset >= 1u << CbufSlotLsb || (uint)slot > CbufSlotMask)
+            {
+                throw new ArgumentOutOfRangeException(nameof(offset), $"Constant buffer operand c{slot}[word {offset}] does not fit its packing.");
+            }
+
             return (slot << CbufSlotLsb) | offset;
         }
 

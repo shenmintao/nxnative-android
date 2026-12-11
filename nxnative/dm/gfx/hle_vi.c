@@ -7,6 +7,7 @@ static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414
 static struct { uint32_t magic; void *layer; } g_native = {0x4e49574e, 0};
 
 HLE_FORCE("_ZN2nn2vi10InitializeEv", "display service init; the host has no vi service", void, h_vi_Init, void) {}
+HLE_FORCE("_ZN2nn2vi27InitializeWithVrrLfcEnabledEv", "display service init with VRR low frame rate compensation; the host has no vi service and no VRR", void, h_vi_InitVrrLfc, void) {}
 HLE_FORCE("_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE", "open default display; the host returns a static object", Result, h_vi_OpenDisp, void **out) {
     *out = &g_display; return RES_OK;
 }
@@ -29,6 +30,10 @@ HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii", "create layer 
     (void)disp; LOG("vi::CreateLayer %dx%d", w, h); *out = &g_layer;
     if (w > 0 && h > 0 && w < 0x10000 && h < 0x10000) g_layer_wh = (uint32_t)w | (uint32_t)h << 16;
     return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21LayerCreationSettingsE", "create layer from creation settings (SDK 22); the host returns a static object",
+          Result, h_vi_CreateLayerSettings, void **out, void *disp, const int32_t *settings) {
+    return h_vi_CreateLayerWH(out, disp, settings ? settings[0] : 0, settings ? settings[1] : 0);
 }
 HLE_FORCE("_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE", "native window handle, passed to the NVN window builder; the host returns a static object", Result, h_vi_GetNative, void **out, void *layer) {
     (void)layer; *out = &g_native; return RES_OK;
@@ -63,14 +68,94 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
 HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE", "built-in panel identity; the host has no panel: all zero", Result, h_vi_PanelId, void *out) {
     memset(out, 0, 0x18); return RES_OK;
 }
+// Switch 2 BufferMaxResolution tiers: 0=720p, 1=1080p, 2=1440p, 3=2160p.
+// Handheld reports 1080p; docked takes DM_DISPLAY_RES (720, 1080, 1440, 2160), else 1080p by default on Android.
+static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
+static int display_res_override(void) {
+    const char *e = getenv("DM_DISPLAY_RES");
+    if (!e || !*e || !strcmp(e, "auto")) return -1;
+    static const char *const k_names[4] = {"720", "1080", "1440", "2160"};
+    for (int i = 0; i < 4; i++) if (!strcmp(e, k_names[i])) return i;
+    static _Atomic int bad;
+    if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_DISPLAY_RES=%s is not 720, 1080, 1440, 2160 or auto: using 1080p", e);
+    return -1;
+}
+static uint32_t buf_max_res(int *fixed) {
+    if (fixed) *fixed = 0;
+    if (dm_opmode() != 1) return 1;
+    int ov = display_res_override();
+    if (ov >= 0) { if (fixed) *fixed = 1; return (uint32_t)ov; }
+    return 1;
+}
+int dm_vi_docked_res(int *w, int *h) {
+    if (dm_opmode() != 1) return 0;
+    int fixed = 0; uint32_t r = buf_max_res(&fixed);
+    if (r > 3) return 0;
+    if (w) *w = k_buf_max_res[r][0]; if (h) *h = k_buf_max_res[r][1];
+    return 1;
+}
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
 //   name[0x40], bool has a layer limit at +0x40, then u64 layer count limit, largest layer width and height. One display, "Default", as Horizon lists for an application
 HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list displays; the host has one, \"Default\"", int, h_vi_ListDisp, void *out, int n) {
     if (n <= 0 || !out) return 0;
+    int fixed = 0;
+    uint32_t r = dm_sdk_ounce() ? buf_max_res(&fixed) : 1;
     uint8_t *p = out; memset(p, 0, 0x60); strcpy((char *)p, "Default");
-    p[0x40] = 1; uint64_t lim[3] = {1, 1920, 1080}; memcpy(p + 0x48, lim, sizeof lim);
+    p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]}; memcpy(p + 0x48, lim, sizeof lim);
     return 1;
 }
 HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }
 HLE_FORCE("_ZN2nn2vi12CloseDisplayEPNS0_7DisplayE", "close display; host static object", void, h_vi_CloseDisp, void *disp) { (void)disp; }
 HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi service", void, h_vi_Fini, void) {}
+
+// ---------- Switch 2 SDKs: BufferMaxResolution, HDR, VRR, refresh rate, extended swap intervals ----------
+HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: 1080p handheld, DM_DISPLAY_RES or 1080p docked",
+          Result, h_vi_BufMaxRes, uint32_t *out, const void *disp) {
+    (void)disp; int fixed = 0; uint32_t r = buf_max_res(&fixed);
+    static _Atomic int once;
+    if (!atomic_exchange(&once, 1))
+        LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s%s)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", fixed ? ", DM_DISPLAY_RES" : "");
+    if (out) *out = r;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: SDR on Android",
+          Result, h_vi_HdrStatus, uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
+    (void)disp; if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 203; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408)",
+          Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
+    (void)disp; if (nits) *nits = 203; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: fixed refresh rate on Android",
+          Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
+    (void)disp; if (on) *on = 0; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: no-op",
+          Result, h_vi_SetVrr, void *disp, unsigned on) { (void)disp; (void)on; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7DisplayE", "display refresh rate in Hz",
+          Result, h_vi_RefreshRate, uint32_t *out, const void *disp) {
+    if (disp != &g_display) return 0x272;
+    const char *e = getenv("DM_VSYNC_HZ"); int hz = e && atoi(e) > 0 ? atoi(e) : 60;
+    if (out) *out = (uint32_t)hz;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: ignored (no VRR)",
+          Result, h_vi_ExtSwap, void *layer, int a, int b) { (void)layer; (void)a; (void)b; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: no-op",
+          Result, h_vi_ExtSwapClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15HdrContentGamutE", "layer HDR metadata: ignored",
+          Result, h_vi_HdrGamut, void *layer, uint32_t g) { (void)layer; (void)g; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE", "layer HDR metadata: ignored",
+          Result, h_vi_HdrToneMap, void *layer, uint32_t m) { (void)layer; (void)m; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: ignored",
+          Result, h_vi_HdrExtLum, void *layer, uint32_t lo, uint32_t hi) { (void)layer; (void)lo; (void)hi; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: ignored",
+          Result, h_vi_HdrStdLum, void *layer, uint32_t lo, uint32_t hi) { (void)layer; (void)lo; (void)hi; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerEfff", "layer HDR metadata: ignored",
+          Result, h_vi_HdrBezier, void *layer, float a, float b, float c) { (void)layer; (void)a; (void)b; (void)c; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerE", "layer HDR metadata cleared: ignored",
+          Result, h_vi_HdrBezierClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi37ClearLayerNextHdrContentGamutMetadataEPNS0_5LayerE", "layer HDR metadata cleared: ignored",
+          Result, h_vi_HdrGamutClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerE", "layer HDR metadata cleared: ignored",
+          Result, h_vi_HdrToneMapClear, void *layer) { (void)layer; return RES_OK; }

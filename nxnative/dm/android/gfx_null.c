@@ -14,7 +14,7 @@
 #include <time.h>
 
 uint64_t guest_ns(void);
-static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; } return g * DM_GAME_GPU_TICK_NUM / 625; }   // profile gpu_tick_rate
+static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); g = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; } return nvn_timestamp_ns ? g : g * DM_GAME_GPU_TICK_NUM / 625; }   // profile gpu_tick_rate or raw ns on Switch 2
 
 // ---------------- memory pools: GPU address = CPU address ----------------
 typedef struct { uint64_t lo, hi; } pool_ent;

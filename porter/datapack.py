@@ -19,8 +19,9 @@ from porter.upstream import settings_registry
 
 MANIFEST = 'nx2a-data.json'
 KEEP_ON_DEVICE = ('settings.txt',)          # the player's choices win over the pack's defaults
-OWNED = ('mods', 'RomFS', 'aoc', 'sysdata', 'RomFSmods', 'textures.astc')   # managed content; remove stale sidecars/old files
+OWNED = ('mods', 'RomFS', 'RomFS.img', 'romfs_programs', 'aoc', 'sysdata', 'RomFSmods', 'textures.astc')   # managed content; remove stale sidecars/old files
 ROMFS = 'RomFS'
+ROMFS_IMG = 'RomFS.img'
 ROMFS_MODS = 'RomFSmods'
 
 
@@ -46,12 +47,19 @@ SEEDABLE = ('RomFS', 'aoc')   # parts another port of the same game version on t
 
 
 def part_key(d, part):
-    """{'files', 'bytes', 'key'} of a pack part (RomFS, aoc): the key is a hash of its paths and sizes. Two packs of one game version have the same key for the same
+    """{'files', 'bytes', 'key'} of a pack part (RomFS / RomFS.img, aoc): the key is a hash of its paths and sizes. Two packs of one game version have the same key for the same
     files (a RomFS is the game's own, the same in every port of that version; a packed RomFS has other sizes), which lets an install copy the part on the device
     from another port of the game instead of pushing it again. None when the part is not in the pack"""
     import hashlib
     r = Path(d) / part
-    if not r.is_dir(): return None
+    if not r.is_dir():
+        if part == ROMFS and (Path(d) / ROMFS_IMG).is_file():
+            img = Path(d) / ROMFS_IMG
+            from porter.upstream import romfs_image
+            ident = romfs_image.file_identity(img)
+            h = hashlib.sha256(f'{ROMFS_IMG}\t{img.stat().st_size}\t{ident}\n'.encode('utf-8')).hexdigest()
+            return {'files': 1, 'bytes': img.stat().st_size, 'key': h}
+        return None
     files = sorted((p.relative_to(r).as_posix(), p.stat().st_size) for p in r.rglob('*') if p.is_file())
     h = hashlib.sha256(''.join(f'{rel}\t{size}\n' for rel, size in files).encode('utf-8')).hexdigest()
     return {'files': len(files), 'bytes': sum(s for _, s in files), 'key': h}
@@ -62,7 +70,7 @@ def romfs_sizes(d):   # {path in the RomFS: size} of the pack in d, '/'-separate
     return {p.relative_to(r).as_posix(): p.stat().st_size for p in r.rglob('*') if p.is_file()} if r.is_dir() else {}
 
 
-def build(dst, *, profile, version, display, patched, romfs, shaders, aoc=None, sysdata=None, romfs_mods=(), language='en-US', languages=(), package=None, env=(), settings=None, files=None, textures=None, profile_h=None, progress=None):
+def build(dst, *, profile, version, display, patched, romfs, shaders, aoc=None, sysdata=None, romfs_mods=(), romfs_programs=None, language='en-US', languages=(), package=None, env=(), settings=None, files=None, textures=None, profile_h=None, progress=None):
     """Write the pack to dst (replacing it). profile: the AndroidProfile; package: the app's, when not the profile's; env: more env.txt rows, after the profile's; settings: settings.txt values over the profile's;
     languages: supported Switch language codes from the NACP when language is 'system'; files: {name in the pack: source} (fpslock.tsv, the button-icon font);
     romfs_mods: the RomFS roots of the player's mods, the first one read first (porter/mods.py);
@@ -72,11 +80,18 @@ def build(dst, *, profile, version, display, patched, romfs, shaders, aoc=None, 
     if tmp.exists(): shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
     n = b = 0
-    for what, src, sub in (('the rewritten modules', patched, 'mods'), ('the RomFS', romfs, 'RomFS'), ('the DLC', aoc, 'aoc'), ('the system data', sysdata, 'sysdata'),
+    romfs_is_img = bool(romfs) and Path(romfs).is_file()
+    for what, src, sub in (('the rewritten modules', patched, 'mods'),
+                           (('the RomFS', None, 'RomFS') if romfs_is_img else ('the RomFS', romfs, 'RomFS')),
+                           ('the sibling program RomFS', romfs_programs, 'romfs_programs'),
+                           ('the DLC', aoc, 'aoc'), ('the system data', sysdata, 'sysdata'),
                            *((f'mod {i + 1}\'s RomFS files', m, f'{ROMFS_MODS}/{i}') for i, m in enumerate(romfs_mods))):
         if not src: continue
         if progress: progress(what)
         dn, db = link_tree(src, tmp / sub); n += dn; b += db
+    if romfs_is_img:
+        if progress: progress('the RomFS image')
+        link_or_copy(Path(romfs), tmp / ROMFS_IMG); n += 1; b += Path(romfs).stat().st_size
     if shaders: link_or_copy(shaders, tmp / 'shaders.dmsv'); n += 1; b += shaders.stat().st_size   # none for an OpenGL ES game
     for name, src in (files or {}).items(): shutil.copyfile(src, tmp / name); n += 1; b += Path(src).stat().st_size
     rows = [f'# Written by nx2android\'s porter for {profile.name} ({profile.id}); KEY=VALUE per line, read by the app at launch',
@@ -85,13 +100,15 @@ def build(dst, *, profile, version, display, patched, romfs, shaders, aoc=None, 
         rows.append('DM_LANG_SUPPORTED=' + ' '.join(languages))
     if aoc: rows.append(f'DM_AOC_DIR={files_folder(package)}/aoc')
     if sysdata: rows.append(f'DM_SYSDATA={files_folder(package)}/sysdata')
+    if romfs_programs: rows.append(f'DM_ROMFS_PROGRAMS={files_folder(package)}/romfs_programs')
     if romfs_mods: rows.append('DM_ROMFS_OVERLAY=' + ':'.join(f'{files_folder(package)}/{ROMFS_MODS}/{i}' for i in range(len(romfs_mods))))   # (hle_fs.c: the first root that has a file wins)
     rows += profile.env + list(env)
     if bad := settings_registry.check_env(rows, ('profile', 'porter'), 'env.txt '): raise ValueError('; '.join(bad))   # nxnative/dm/settings.tsv
     (tmp / 'env.txt').write_text('\n'.join(rows) + '\n', encoding='utf-8', newline='\n')
     if sets := {**profile.settings, **(settings or {})}: (tmp / 'settings.txt').write_text(''.join(f'{k}={v}\n' for k, v in sets.items()), encoding='utf-8', newline='\n')
+    dlc_ids = sorted(int(p.stem if p.suffix == '.img' else p.name) for p in aoc.iterdir() if (p.is_dir() and p.name.isdigit()) or (p.is_file() and p.suffix == '.img' and p.stem.isdigit())) if aoc else []
     man = dict(title_id=profile.id, name=profile.name, package=package, version=version, display=display, language=language, requires=profile.requires,
-               files=n, bytes=b, dlc=sorted(int(p.name) for p in aoc.iterdir() if p.is_dir() and p.name.isdigit()) if aoc else [],
+               files=n, bytes=b, dlc=dlc_ids,
                sysdata=sorted(p.name for p in sysdata.iterdir() if p.is_dir()) if sysdata else [], made=time.strftime('%Y-%m-%d %H:%M:%S'))
     if textures:
         if textures.get('representation') != 'astc-mixed-zstd-v1' or textures.get('file') != 'textures.astc': raise ValueError('invalid texture representation')

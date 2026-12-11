@@ -220,4 +220,10 @@ CUTS = {
     (0x1423fc, '08fca752', '087ca052', 'AddressRegionManager constructor: node area limit mov w8,#0x3fe00000 → mov w8,#0x3e00000'),
     (0x142468, '09fca752', '097ca052', 'AddressRegionManager constructor: length of the node area registered as an occupied region mov w9,#0x3fe00000 → mov w9,#0x3e00000'),
   ],
+  # SDK 22.2.0 Ounce (Switch 2: Fire Emblem Fortune's Weave v131072, ported from seedds/nxnative sdk_patches.py):
+  # AddressRegionManager constructor at sdk+0x16ba30 with return address signing; node area 1 GB -> 62 MB.
+  '5b1602f3a2965f44ab13124cadbdf148': [
+    (0x16ba48, '08fca752', '087ca052', 'AddressRegionManager constructor: node area limit mov w8,#0x3fe00000 → mov w8,#0x3e00000'),
+    (0x16bad4, '09fca752', '097ca052', 'AddressRegionManager constructor: length of the node area registered as an occupied region mov w9,#0x3fe00000 → mov w9,#0x3e00000'),
+  ],
 }

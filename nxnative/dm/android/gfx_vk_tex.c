@@ -438,9 +438,9 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
         if (e) g_astc_shadow += e->source_bytes; else g_astc_demotions++;
     }
     { static int n; const char *e = getenv("DM_VK_LOG_UPLOADS"); if (e && atoi(e) && n < 60) { n++;   // which packaged textures are (re-)uploaded
-        VKLOG("upload: serial %llu %ux%ux%u nvn format %#x (vk %d) target %d levels %u layers %u flags %#x stride %u size %llu mem %p, tileH*100+pkg_block_h %d%s",
+        VKLOG("upload: serial %llu %ux%ux%u nvn format %#x (vk %d) target %d levels %u layers %u flags %#x stride %u size %llu mem %p, tileH*100+pkg_layout %d%s",
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
-              (const void *)t->mem, (int)t->L.tileH * 100 + t->d.pkg_block_h, im->packaged > 1 ? " (again)" : ""); } }
+              (const void *)t->mem, (int)t->L.tileH * 100 + t->d.pkg_layout, im->packaged > 1 ? " (again)" : ""); } }
     if (track_writes && im->packaged < 100) im->packaged++;
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
@@ -1170,8 +1170,10 @@ VkSampler vk_dummy_sampler(void) {
 VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int) {
     static VkImageView cache[4][2][2][2][2]; static vkimg_t *imgs[4][2][2][2]; static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     int d = dim == 0 ? 0 : dim == 2 ? 2 : dim == 3 ? 3 : 1; arrayed = !!arrayed; ms = !!ms && d == 1; storage = !!storage; is_int = !!is_int;
+    VkImageView v = __atomic_load_n(&cache[d][arrayed][ms][storage][is_int], __ATOMIC_ACQUIRE);
+    if (v) return v;
     pthread_mutex_lock(&mu);
-    VkImageView v = cache[d][arrayed][ms][storage][is_int];
+    v = cache[d][arrayed][ms][storage][is_int];
     if (!v) {
         vkimg_t **pi = &imgs[d][ms][storage][is_int];
         if (!*pi) {
@@ -1188,7 +1190,7 @@ VkImageView vk_dummy_view(int dim, int arrayed, int ms, int storage, int is_int)
         VkImageViewType type = d == 0 ? (arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D) : d == 2 ? VK_IMAGE_VIEW_TYPE_3D : d == 3 ? (arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE) : (arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
         uint32_t nly = type == VK_IMAGE_VIEW_TYPE_CUBE ? 6 : type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? 12 : arrayed ? im->layers : 1;
         VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, type, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, nly}};
-        VKCHK(vkCreateImageView(V.dev, &ci, NULL, &v)); cache[d][arrayed][ms][storage][is_int] = v;
+        VKCHK(vkCreateImageView(V.dev, &ci, NULL, &v)); __atomic_store_n(&cache[d][arrayed][ms][storage][is_int], v, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&mu);
     return v;
@@ -1330,10 +1332,10 @@ VkBufferView vk_tex_row_view(const tex_t *t) {
     uint64_t a0 = (uint64_t)(uintptr_t)t->mem;
     if (linear) vk_ubd_read(a0, n, p);
     else {   // row 0 of a GOB is four 16-byte runs (nvn_deswizzle.c gob_off): copy them run by run; a GOB row's bytes past the texture's own are left out
-        uint8_t tmp[16];
+        uint8_t tmp[16]; int sw2 = nvn_gob_order(&t->d);
         for (uint32_t x = 0; x < n; x += 16) {
             uint32_t k = n - x < 16 ? (uint32_t)(n - x) : 16;
-            vk_ubd_read(a0 + base + nvn_bl_offset(x, 0, 0, row_bytes, rows, th, td), 16, tmp); memcpy(p + x, tmp, k);
+            vk_ubd_read(a0 + base + nvn_bl_offset(x, 0, 0, row_bytes, rows, th, td, sw2), 16, tmp); memcpy(p + x, tmp, k);
         }
     }
     VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, sb, f->vk, so, n}; VkBufferView v;

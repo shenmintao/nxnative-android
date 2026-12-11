@@ -32,15 +32,10 @@ MiB = 1 << 20
 
 
 def nso(path):
-    """An NSO module: its three segments decompressed (the image without bss), build ID, segment sizes and bss size"""
-    import lz4.block
-    d = Path(path).read_bytes(); flags = struct.unpack_from('<I', d, 0xc)[0]
-    segs = [struct.unpack_from('<III', d, 0x10 + i * 0x10) for i in range(3)]; csz = struct.unpack_from('<III', d, 0x60)
-    img = bytearray(segs[2][1] + segs[2][2])
-    for i, (fo, mo, sz) in enumerate(segs):
-        raw = d[fo:fo + csz[i]]
-        img[mo:mo + sz] = lz4.block.decompress(raw, uncompressed_size=sz) if flags >> i & 1 else raw
-    return bytes(img), d[0x40:0x50].hex(), [sz for _, _, sz in segs], struct.unpack_from('<I', d, 0x3c)[0]
+    """An NSO module: its three segments decompressed (the image without bss, supporting LZ4 and ZBIC), build ID, segment sizes and bss size"""
+    import nso as nso_mod
+    m = nso_mod.load(Path(path).read_bytes(), str(path))
+    return bytes(m.image), m.build_id[:0x10].hex(), [sz for _, sz in m.segments], m.bss
 
 
 def kind(m):   # a short name for what a module is: its NintendoSDK component, GLSLC, or the nn:: namespace most of its exports are in
@@ -50,12 +45,20 @@ def kind(m):   # a short name for what a module is: its NintendoSDK component, G
     return areas.most_common(1)[0][0] if areas else '?'
 
 
-def romfs_files(romfs):   # (path, size, first 32 bytes) of every RomFS file: from nx_extract's manifest, or read from a RomFS folder
+def romfs_files(romfs):   # (path, size, first 32 bytes) of every RomFS file: from nx_extract's manifest, RomFS.img, or read from a RomFS folder
+    import romfs as rfs
     romfs = Path(romfs)
-    if romfs.is_file():
+    if romfs.is_file() and not rfs.is_image(romfs):
         for line in romfs.read_text(errors='replace').splitlines():
             if line.startswith('#'): continue
-            path, size, head = line.split('\t'); yield path, int(size), bytes.fromhex(head)
+            path, size, head = line.split('\t')[:3]; yield path, int(size), bytes.fromhex(head)
+        return
+    if rfs.is_image(romfs):
+        im = rfs.Path(romfs)
+        for p in im.rglob('*'):
+            if p.is_file():
+                with rfs.open(p, 'rb') as f: head = f.read(32)
+                yield '/' + p.relative_to(im).as_posix(), p.stat().st_size, head
         return
     for d, _, names in os.walk(romfs):
         for n in names:
@@ -209,18 +212,23 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
 
 
 def build_sources(exefs, romfs, modules):
-    """shader_sources from an extraction (its ExeFS and RomFS folders) and the modules the profile loads"""
+    """shader_sources from an extraction (its ExeFS and RomFS folder or RomFS.img) and the modules the profile loads"""
+    import romfs as rfs
     exefs = Path(exefs); main = nso(exefs / 'main')[0]
     imports = {s for s, defined, _ in nso_syms.dynsyms(main) if not defined}; glsl_src = main.count(b'#version '); gl_names = main.count(b'glShaderSource'); gl_src = len(re.findall(GL_SRC, main))
-    if not glsl_src and 'glslcCompile' in imports and Path(romfs).is_dir():
+    is_img = rfs.is_image(romfs)
+    walk = rfs.walk if is_img else os.walk
+    opener = rfs.open if is_img else open
+    if not glsl_src and 'glslcCompile' in imports and (Path(romfs).is_dir() or is_img):
         # A thin launcher main can import glslcCompile while the GLSL sources live inside its runtime-loaded NRO modules (The Binding of Isaac: Afterbirth+ 1.7.9b)
-        for d, _, names in os.walk(romfs):
+        for d, _, names in walk(romfs):
             for n in names:
+                p = os.path.join(d, n)
                 if n.lower().endswith('.nro'):
-                    glsl_src += Path(d, n).read_bytes().count(b'#version ')
+                    with opener(p, 'rb') as f: glsl_src += f.read().count(b'#version ')
                 # ... or as loose GLSL source files that the engine reads and compiles (Puppy Cross: 101 .vert / .frag files in RomFS/shaders, glslcCompile in subsdk1)
                 elif n.lower().endswith(GLSL_FILES):
-                    with open(os.path.join(d, n), 'rb') as f: glsl_src += b'#version ' in f.read(4096)
+                    with opener(p, 'rb') as f: glsl_src += b'#version ' in f.read(4096)
     glslc_mods = [m for m in modules if m != 'main' and glsl_src and 'glslcCompile' in imports and (exefs / m).exists()
                   and any(s == 'glslcCompile' and defined for s, defined, _ in nso_syms.dynsyms(nso(exefs / m)[0]))]
     spirv = 0
@@ -228,29 +236,32 @@ def build_sources(exefs, romfs, modules):
         spirv = sum(1 for _, _, head in romfs_files(romfs) if head.startswith(bytes.fromhex('03022307')))
     sys.path.insert(0, str(HERE.parent / 'gfx/tools')); import uepak
     trinity = 0
-    for d, _, names in os.walk(romfs):
+    for d, _, names in walk(romfs):
         for n in names:
             if n.endswith('.trpfs'):
-                with open(os.path.join(d, n), 'rb') as f: trinity += f.read(8) == b'ONEPACK\0'
-    gl_files = sum(1 for _, _, names in os.walk(romfs) for n in names if n.lower().endswith(GL_FILES)) if 'eglCreateWindowSurface' in imports else 0
+                with opener(os.path.join(d, n), 'rb') as f: trinity += f.read(8) == b'ONEPACK\0'
+    gl_files = sum(1 for _, _, names in walk(romfs) for n in names if n.lower().endswith(GLSL_FILES)) if 'eglCreateWindowSurface' in imports else 0
     oodle_pkz = 0   # PlatinumGames PKZ archives whose name table (after the 0x20-byte entries) names Oodle Kraken: their entries are decoded with the game's own decoder
-    for d, _, names in os.walk(romfs):
+    for d, _, names in walk(romfs):
         for n in names:
             if n.endswith('.pkz'):
-                with open(os.path.join(d, n), 'rb') as f:
+                with opener(os.path.join(d, n), 'rb') as f:
                     h = f.read(0x20)
                     if h[:4] == b'pkzl':
                         cnt, eo, nl = struct.unpack_from('<III', h, 0x10); f.seek(eo + 0x20 * cnt); oodle_pkz += b'OodleKraken\0' in f.read(nl)
     oodle_gfpak = 0   # Game Freak's GFPAK archives (GFLXPACK) whose first entry is Oodle Kraken (compression 3: Pokémon Legends: Arceus; Sword's are LZ4)
-    for d, _, names in os.walk(romfs):
+    for d, _, names in walk(romfs):
         for n in names:
             if n.endswith('.gfpak'):
-                with open(os.path.join(d, n), 'rb') as f:
+                with opener(os.path.join(d, n), 'rb') as f:
                     h = f.read(0x20)
                     if h[:8] == b'GFLXPACK' and struct.unpack_from('<I', h, 0x10)[0]:
                         f.seek(struct.unpack_from('<Q', h, 0x18)[0]); e = f.read(4); oodle_gfpak += len(e) == 4 and struct.unpack_from('<H', e, 2)[0] == 3
-    return shader_sources(imports, glsl_src, glslc_mods, spirv, len(uepak.unreal_paks(str(romfs), legacy=False)), trinity, len(uepak.legacy_decoder_paks(str(romfs))), gl_names, gl_src, gl_files, oodle_pkz,
-                          oodle_gfpak, len(uepak.io_shader_tocs(str(romfs))))   # #425: a supported IoStore shader library need not have a companion pak
+    upaks = 0 if is_img else len(uepak.unreal_paks(str(romfs), legacy=False))
+    lpaks = 0 if is_img else len(uepak.legacy_decoder_paks(str(romfs)))
+    iotocs = 0 if is_img else len(uepak.io_shader_tocs(str(romfs)))
+    return shader_sources(imports, glsl_src, glslc_mods, spirv, upaks, trinity, lpaks, gl_names, gl_src, gl_files, oodle_pkz,
+                          oodle_gfpak, iotocs)   # #425: a supported IoStore shader library need not have a companion pak
 
 
 def va_heap(sysres, imports):   # virtual address memory (an NPDM system resource) and a heap: the alias / heap split is a starting point the heap check corrects (Wonder, Tears of the Kingdom; Engage's pool is its own measurement)

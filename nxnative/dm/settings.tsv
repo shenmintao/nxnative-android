@@ -29,6 +29,7 @@ DM_DBG	str		debug	?	main.c
 DM_DBG_AU_FRAMES	int		debug	?	hle_audio.c	diagnostic: on the Mac, make the sound card callback ask N frames each time (1024 = the iOS default, reproduces the crackling)
 DM_DETCLOCK	str		debug	?	hle_nvn.c hle_os.c	
 DM_DETCLOCK_PACE	bool		debug	?	hle_nvn.c	
+DM_DISPLAY_RES	str		debug	start	hle_vi.c	Switch 2 docked display tier: 720, 1080, 1440, 2160, or auto (default 1080 on Android)
 DM_DYN_FPS	int		profile	live	hle_nvn.c	the frame rate DM_DYN_SCALE's budget is a share of, 30 or 60, when the frame step is off; unset = the rate the game's present interval gives. For a game that paces itself at 30 fps with interval 1 (the budget otherwise reads 60 fps)
 DM_DYN_SCALE	str		profile	live	hle_nvn.c	the host's dynamic resolution: a level for a profile's env row, `low` (lowest scale 0.85 against 90% of the frame time), `medium` (0.70, 85%) or `high` (0.50, 80%), or a number, the lowest scale (0.5 to 0.95, 85% budget); 0 or unset = off. In a game with a render-scale stub: every 30 frames held at the cap, GPU p90 over the budget lowers the scale 0.05, under 70% of it raises it (Tears of the Kingdom's pond: 1.0 -> 0.6 saved only 2.6 ms of GPU p90). In a game without one (no state page) it steers the engine's own dynamic resolution: the GPU clock the game reads (nvnDeviceGetTimestampInNanoseconds, GetCurrentTimestampInNanoseconds) runs k times as fast, k between 1 and 1 / (lowest scale)², raised 15% while GPU p90 is over the budget and lowered under 70% of it, the budget taken at 30 fps under a 30 fps ceiling (hle_nvn.c engine_dyn_tick). Only for engines whose resolution controller reads NVN counter timestamps (Pokémon Scarlet / Violet); a game that paces frames on them would be thrown off
 DM_ENV_FILE_KEYS	str		app,ios	start	main.m	the iOS launcher: the keys an env file set (Launcher.swift keeps them)
@@ -48,6 +49,7 @@ DM_FSLOG_HASH	str		debug	?	hle_fs.c	DM_FSLOG_HASH=1: append a column with the FN
 DM_FULLSCREEN	str		debug,ios	?	front_mac.m	start in fullscreen
 DM_GAME_ARGS_ADD	str		debug	start	main.c	more arguments after the profile's `game_args`, split at spaces: an engine's own options tried without a new port. A shipping Unreal build ignores `-dpcvars=` and `-ini:` (Final Fantasy Resonance: `r.ScreenPercentage=25` changed nothing)
 DM_GAME_ENV	str		debug	?	hle_os.c	
+DM_GFX_SCALE	int	0	debug	start	hle_oe.c	Switch 2 graphics scale tier (0 = full GPU, 1 or 2 = reduced)
 DM_GLSLC_CAPTURE	str		debug	?	hle_glslc.c	
 DM_GL_ACTIVE	str		debug	?	gfx_vk_shader.c	
 DM_GL_CAPTURE	str		debug,ios	?	hle_gl.m	
@@ -224,6 +226,7 @@ DM_RENDER_SCALE	float		profile	live	hle_nvn.c loader.c	games with a render-scale
 DM_RES_CHECK	str		debug,ios	?	nvn_mtl.m	
 DM_ROMFS	str		porter	?	front_android.c	a RomFS folder outside the app's files folder (porter install --romfs-at)
 DM_ROMFS_OVERLAY	str		porter	start	hle_fs.c	folders read before the game's RomFS, ':'-separated, the first that has a file wins: the player's RomFS mods (porter --mod, the data pack's RomFSmods/<n>)
+DM_ROMFS_PROGRAMS	str		porter	start	hle_fs.c	sibling program RomFS images (<index>.img) for Switch 2 multi-program titles
 DM_ROMFS_ZSTD	bool	0	porter	?	hle_fs.c	1 = the RomFS holds zstd-packed files (porter writes it for a packed RomFS)
 DM_ROOT	str		app	?	gfx_vk_exec.c gfx_vk_pipeline_cache.inc gfx_vk_present.c …	the app's files folder (the Android front end sets it)
 DM_RT	str		debug	?	hle_nvn.c	

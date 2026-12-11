@@ -37,12 +37,14 @@ def harness():
 #include <stdlib.h>
 #include <string.h>
 static struct { VkDevice dev; VkPhysicalDeviceProperties props; } V;
+enum { DMSH_PUSH_BANK = 24, DMSH_PUSH_BLOCKS = 8, DMSH_PUSH_SIZE = 256, DMSH_C0_DISPATCH_NVN2 = 4 };
+static int dm_sdk_ounce(void) { return 0; }
 typedef struct { int stage, index; uint64_t addr, size; } p_bind_buf;
-static struct { p_bind_buf ssbo[6][16], ubo[6][16]; uint64_t tex[6][256], img[6][8], samp[6][128]; } S;
+static struct { p_bind_buf ssbo[6][16], ubo[6][16]; uint64_t tex[6][256], img[6][8], samp[6][128]; uint8_t push_gfx[DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE], push_cs[DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE]; uint64_t push_gen[2]; size_t push_hi[2]; } S;
 static uint32_t g_dispatch[3], g_draw_binst;
 static uint64_t g_set_epoch = 1;
 static int g_x_nodrvc;
-static uint64_t g_c2h[6]; static int g_c2fast;   /* c2 by its slots: off, the content-hashed path under test (on in c2_verify) */
+static uint64_t g_c2h[6], g_ssboh[6]; static int g_c2fast;   /* c2 by its slots: off, the content-hashed path under test (on in c2_verify) */
 static int g_c2_check; static uint64_t g_c2_checked, g_c2_bad, g_c2_hit, g_c2_put, g_drv_content;
 #define VKLOG(...) ((void)0)
 enum { DRVC = 1024 };

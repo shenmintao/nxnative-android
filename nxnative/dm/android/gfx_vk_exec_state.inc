@@ -4,7 +4,9 @@ static struct {
     p_bind_buf ubo[6][16], ssbo[6][16];
     uint64_t tex[6][256], samp[6][128], img[6][32], tex_sseq[6][256], samp_sseq[6][128];   // *_sseq: the sampler registrations made before the bind (gfx_vk_tex.c vk_samp_at)
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
-    uint32_t vattr[16]; vs_st vstream[16]; NVNbufferRange vbuf[16];
+    uint32_t vattr[32]; vs_st vstream[16]; NVNbufferRange vbuf[16];
+    uint8_t push_gfx[DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE], push_cs[DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE];   // NVN2 push constants (c[24])
+    uint64_t push_gen[2]; size_t push_hi[2];
     float vp[16][4]; float dnear, dfar; p_scissor sc; int sc_set; uint8_t vp_sw[16][4];   // vp_sw: viewport swizzles XOR the identity (p_vp_swizzle)
     int sref[2], smask[2], swmask[2];
     p_poly_offset pofs; float blendc[4]; int depth_clamp, rast_discard, prim_restart; float aref;

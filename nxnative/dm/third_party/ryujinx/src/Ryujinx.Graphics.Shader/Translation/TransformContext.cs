@@ -13,6 +13,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         public readonly TargetLanguage TargetLanguage;
         public readonly ShaderStage Stage;
         public readonly TranslationFlags Flags;
+        public readonly bool Ampere;   // nxnative: the code is Ampere (NVN2) machine code (TranslationFlags.Ampere)
         public readonly ref FeatureFlags UsedFeatures;
 
         public TransformContext(
@@ -36,6 +37,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             TargetLanguage = targetLanguage;
             Stage = stage;
             Flags = flags;
+            Ampere = flags.HasFlag(TranslationFlags.Ampere);
             UsedFeatures = ref usedFeatures;
         }
     }

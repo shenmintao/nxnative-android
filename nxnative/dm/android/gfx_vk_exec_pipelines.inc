@@ -5,10 +5,10 @@ static uint64_t key64(const uint8_t k[8]) { uint64_t v = 0; for (int i = 0; i < 
 static void shader_dump(const prog_t *p, unsigned i, uint64_t kk) {
     static int on = -1; if (on < 0) on = getenv("DM_NVN_SHDUMP") != NULL;
     if (!on || i >= p->nstage || !p->sd[i].control || !p->sd[i].data) return;
-    uint32_t ncode; memcpy(&ncode, (const uint8_t *)p->sd[i].control + 0x704, 4);
+    uint32_t nctl, ncode; nvn_ctl_lens(p->sd[i].control, &nctl, &ncode);
     const char *dir = getenv("DM_ROOT"); char path[1024]; snprintf(path, sizeof path, "%s/shader_%016llx.bin", dir ? dir : ".", (unsigned long long)kk);
     FILE *f = fopen(path, "wb"); if (!f) return;
-    fwrite(p->sd[i].control, 1, 0x880, f); if (ncode < (1u << 24)) fwrite((const void *)(uintptr_t)p->sd[i].data, 1, ncode, f); fclose(f);
+    fwrite(p->sd[i].control, 1, nvn_is_nvn2_ctl(p->sd[i].control) ? nctl : 0x880, f); if (ncode < (1u << 24)) fwrite((const void *)(uintptr_t)p->sd[i].data, 1, ncode, f); fclose(f);
     VKLOG("shader %016llx written to %s", (unsigned long long)kk, path);
 }
 static void bind_program(const p_bind_program *bp) {

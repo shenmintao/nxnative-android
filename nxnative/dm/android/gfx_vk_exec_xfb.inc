@@ -251,7 +251,7 @@ typedef struct {
     vkshader_t *vs, *gs;
     p_bind_buf ubo0[16], ubo2[16], ssbo0[16], ssbo2[16];
     uint64_t ssboh0, ssboh2;
-    uint32_t vattr[16];
+    uint32_t vattr[32];
     vs_st vstream[16];
     NVNbufferRange vbuf[16];
     int prim_restart;
@@ -459,7 +459,7 @@ static void gs_batch_flush(void) {
     memcpy(sv_ssbo0, S.ssbo[0], sizeof sv_ssbo0);
     memcpy(sv_ssbo2, S.ssbo[2], sizeof sv_ssbo2);
     uint64_t sv_ssboh0 = g_ssboh[0], sv_ssboh2 = g_ssboh[2];
-    uint32_t sv_vattr[16]; vs_st sv_vstream[16]; NVNbufferRange sv_vbuf[16];
+    uint32_t sv_vattr[32]; vs_st sv_vstream[16]; NVNbufferRange sv_vbuf[16];
     memcpy(sv_vattr, S.vattr, sizeof sv_vattr);
     memcpy(sv_vstream, S.vstream, sizeof sv_vstream);
     memcpy(sv_vbuf, S.vbuf, sizeof sv_vbuf);
@@ -860,7 +860,13 @@ static void dispatch(const p_dispatch *d) {
     if (d->ind) {
         VkBuffer b = indirect_c0.buffer; VkDeviceSize o = indirect_c0.offset + 0x200;
         if (!b) vk_scratch(12, 4, &b, &o);   // the shader does not read c0; the dispatch still needs one contiguous GPU record
-        for (int i = 0; i < nspans; i++) { spans[i].dstOffset += o; vkCmdCopyBuffer(cb, src[i], b, 1, &spans[i]); }
+        for (int i = 0; i < nspans; i++) {
+            if (indirect_c0.buffer && dm_sdk_ounce()) {
+                VkBufferCopy sp2 = spans[i]; sp2.dstOffset += indirect_c0.offset + DMSH_C0_DISPATCH_NVN2;
+                vkCmdCopyBuffer(cb, src[i], b, 1, &sp2);
+            }
+            spans[i].dstOffset += o; vkCmdCopyBuffer(cb, src[i], b, 1, &spans[i]);
+        }
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
                               VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
