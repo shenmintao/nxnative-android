@@ -37,7 +37,7 @@
 #        uepak.py job <RomFS> <main NSO> <work dir> [<Mac host> <rewritten modules>]   the shader code archives of every pak, and an Oodle job of their Oodle-compressed shaders (LZ4 ones
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import ctypes, json, os, struct, sys, zlib
+import ctypes, json, os, re, struct, sys, zlib
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../tools'))
 from romfs import os, open   # noqa: E402, F811
 
@@ -192,7 +192,7 @@ def footer(f):
     if ver == 7:   # encryption key GUID (16), encrypted index flag, magic, version, offset, size, SHA-1; no method names
         f.seek(-0x3d, 2); ft = f.read(0x3d); ioff, isz = struct.unpack_from('<QQ', ft, 0x19)
         return ft[0x10], ioff, isz, [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)], ver
-    if ver not in (8, 11): raise ValueError(f'pak version {ver}, only {", ".join(map(str, LEGACY))} and 11 are read')
+    if ver not in (8, 11, 12): raise ValueError(f'pak version {ver}, only {", ".join(map(str, LEGACY))}, 11 and 12 are read')
     f.seek(-(back + 17), 2); ft = f.read(back + 17); k = 17
     ioff, isz = struct.unpack_from('<QQ', ft, k + 8)
     methods = [ft[k + 44 + 32 * i:k + 76 + 32 * i].rstrip(b'\0').decode('latin1')
@@ -248,7 +248,7 @@ def file_key(pak):
     if not enc and os.path.isfile(main):
         pk = Pak(pak)
         with pk.f:
-            tgt = next((e for n, e in pk.legacy_shader_entries() if n.endswith('.uasset') and e['encrypted'] and not e['method']), None) if pk.version == 11 else None
+            tgt = next((e for n, e in pk.legacy_shader_entries() if n.endswith('.uasset') and e['encrypted'] and not e['method']), None) if pk.version in (11, 12) else None
             if tgt: pk.f.seek(tgt['off'] + pk.entry_header); blk = pk.f.read(16)
         if tgt:
             img, lo, hi = nso_image(main)[:3]
@@ -394,15 +394,17 @@ class Toc:
     (5 + 5 bytes, big-endian), the perfect hash seeds and overflow list (u32 each), the blocks (5-byte offset, 3-byte stored size, 3-byte raw size, u8 method; little-endian), the method names"""
     def __init__(self, path, key=None):
         b = open(path, 'rb').read()
-        if b[:16] != TOC_MAGIC: raise ValueError(f'{path}: not an IoStore TOC')
+        if len(b) < 144 or b[:16] != TOC_MAGIC: raise ValueError(f'{path}: not an IoStore TOC')
         self.path, self.key, self.version = path, key, b[16]
         hsz, n, nblk, bsz, nmeth, mlen, self.block_size, _, nparts = struct.unpack_from('<9I', b, 20)
         if bsz != 12: raise ValueError(f'{path}: compression block entries of {bsz} bytes')
         self.encrypted = b[80] >> 1 & 1
+        self.key_guid = b[64:80]
         nseeds = struct.unpack_from('<I', b, 84)[0] if self.version >= 4 else 0
         self.part_size = struct.unpack_from('<Q', b, 88)[0] if self.version >= 3 and nparts > 1 else 1 << 64
         nover = struct.unpack_from('<I', b, 96)[0] if self.version >= 5 else 0
-        if self.encrypted and not key: raise ValueError(f'{path}: the container is encrypted and no key was given')
+        need = hsz + 22 * n + 4 * nseeds + 4 * nover + 12 * nblk + mlen * nmeth
+        if len(b) < need: raise ValueError(f'{path}: truncated IoStore TOC')
         o = hsz; self.ids = [b[o + 12 * i:o + 12 * i + 12] for i in range(n)]; o += 12 * n
         self.ranges = [(int.from_bytes(b[o + 10 * i:o + 10 * i + 5], 'big'), int.from_bytes(b[o + 10 * i + 5:o + 10 * i + 10], 'big')) for i in range(n)]; o += 10 * n + 4 * nseeds + 4 * nover
         self.blocks = []
@@ -420,6 +422,7 @@ class Toc:
         return self.files[part]
     def read(self, i, decode=None):
         """Chunk i's bytes; Oodle blocks need decode(block bytes, raw length) → bytes (the game's own decoder, OodleHost)"""
+        if self.encrypted and not self.key: raise ValueError(f'{self.path}: the container is encrypted and no key was given')
         off, ln = self.ranges[i]; first = off // self.block_size; out = []
         for k in range(first, (off + ln - 1) // self.block_size + 1 if ln else first):
             at, size, raw, m = self.blocks[k]; f = self.ucas(at // self.part_size); f.seek(at % self.part_size)
@@ -444,25 +447,36 @@ def io_library_name(toc, i, names):
         if city64(n[len('ShaderArchive-'):].lower().encode('utf-16-le')).to_bytes(8, 'little') == h: return n
     return f'ShaderArchive-IoStore-{h.hex()}'
 
-def io_archive(toc, i, decode):
-    """An IoStore shader library (Unreal Engine 5: FIoStoreShaderCodeArchive) as a version 2 shader code archive with every shader decoded, the form the shader tools read.
-    The library chunk: u32 version (1), shader map hashes (20 bytes each), shader hashes (20 each), the shader groups' chunk IDs (12 each), shader map entries {u32 first index, u32 shader count},
-    shader entries (u64: frequency in bits 0-3, group in 4-33, offset in the group's decoded bytes from bit 34), group entries {u32 first index, u32 shader count, u32 raw size, u32 stored size},
-    shader indices (u32): each a u32 count and its elements. Each group is one ShaderCode chunk holding its shaders end to end, Oodle-compressed as a whole when its stored size is below its raw
-    size (FINAL FANTASY RESONANCE: 5,919 groups of 74,244 shaders); a shader runs to the next shader's offset in its group, or to the group's end"""
-    r = R(toc.read(i, decode))
-    if r.take('<I') != 1: raise ValueError(f'{toc.path}: shader library chunk {i} is not version 1')
-    maph = r.raw(20 * r.take('<I')); nsh = r.take('<I'); shh = r.raw(20 * nsh)
+def _io_library_tables(r, hash_size):
+    maph = r.raw(hash_size * r.take('<I')); nsh = r.take('<I'); shh = r.raw(hash_size * nsh)
     gids = [r.raw(12) for _ in range(r.take('<I'))]
     maps = [r.take('<II') for _ in range(r.take('<I'))]
     n = r.take('<I'); ents = struct.unpack_from(f'<{n}Q', r.b, r.o); r.o += 8 * n
     groups = [r.take('<IIII') for _ in range(r.take('<I'))]
     k = r.take('<I'); idx = struct.unpack_from(f'<{k}I', r.b, r.o); r.o += 4 * k
-    if r.o != len(r.b) or n != nsh or len(gids) != len(groups): raise ValueError(f'{toc.path}: shader library chunk {i} does not parse')
+    if r.o != len(r.b) or n != nsh or len(gids) != len(groups): raise ValueError(f'shader library does not parse with {hash_size}-byte hashes')
+    return maph, shh, gids, maps, ents, groups, idx
+
+def _widen_io_hashes(hashes):
+    return b''.join(hashes[k:k + 8] + bytes(12) for k in range(0, len(hashes), 8))
+
+def io_archive(toc, i, decode, chunk=None):
+    """An IoStore shader library (Unreal Engine 5: FIoStoreShaderCodeArchive) as a version 2 shader code archive with every shader decoded, the form the shader tools read.
+    Supports both 20-byte SHA-1 and 8-byte xxHash64 hash tables, and cross-container patch lookup via chunk(cid) -> (toc, index) (ported from seedds/nxnative)."""
+    r = R(toc.read(i, decode))
+    if r.take('<I') != 1: raise ValueError(f'{toc.path}: shader library chunk {i} is not version 1')
+    try:
+        maph, shh, gids, maps, ents, groups, idx = _io_library_tables(r, 20)
+    except (ValueError, struct.error):
+        r.o = 4
+        maph, shh, gids, maps, ents, groups, idx = _io_library_tables(r, 8)
+        maph, shh = _widen_io_hashes(maph), _widen_io_hashes(shh)
+    n = len(ents)
     code = [None] * n
     for g, (gid, (first, cnt, raw, stored)) in enumerate(zip(gids, groups)):
-        if gid not in toc.index: raise ValueError(f'{toc.path}: shader group {g} has no chunk')
-        d = toc.read(toc.index[gid], decode)
+        owner = chunk(gid) if chunk else (toc, toc.index.get(gid))
+        if not owner or owner[1] is None: raise ValueError(f'{toc.path}: shader group {g} ({gid.hex()}) is in no container under the RomFS')
+        d = owner[0].read(owner[1], decode)
         if len(d) != stored: raise ValueError(f'{toc.path}: shader group {g} is {len(d)} bytes, its entry says {stored}')
         if stored < raw: d = decode(d, raw)
         mine = sorted(((ents[s] >> 34, s) for s in idx[first:first + cnt]))
@@ -477,16 +491,39 @@ def io_archive(toc, i, decode):
     out += struct.pack('<I', 0) + struct.pack(f'<I{len(idx)}I', len(idx), *idx)
     return bytes(out) + b''.join(code)
 
-def io_shader_tocs(romfs):
-    """The IoStore containers under the RomFS that hold Unreal Engine 5 shader libraries"""
+def mount_order(path):
+    """A container's place in the mount stack: the base container first, then numbered _P patch chunks in order."""
+    m = re.search(r'(?:_(\d+))?_P\.utoc$', os.path.basename(path), re.IGNORECASE)
+    return (1, int(m.group(1) or 0), path) if m else (0, 0, path)
+
+def io_tocs(romfs):
+    """Every IoStore container under the RomFS, in mount order (base then _P patches)."""
     out = []
     for dp, _, fs in os.walk(romfs):
         for f in fs:
             if not f.endswith('.utoc'): continue
-            try:
-                if Toc(os.path.join(dp, f), b'\0' * 32).of_type(IO_SHADER_LIBRARY): out.append(os.path.join(dp, f))
-            except (OSError, ValueError, struct.error, IndexError): pass   # truncated headers or chunk/block records
-    return sorted(out)
+            try: out.append(Toc(os.path.join(dp, f)))
+            except (OSError, ValueError, struct.error, IndexError): pass
+    return sorted(out, key=lambda t: mount_order(t.path))
+
+def io_shader_tocs(romfs):
+    """The IoStore containers under the RomFS that hold Unreal Engine 5 shader libraries"""
+    return [t.path for t in io_tocs(romfs) if t.of_type(IO_SHADER_LIBRARY)]
+
+def encrypted_pak_indexes(romfs):
+    """Map each encryption GUID to a pak index that can verify the game's key for it."""
+    sources = {}
+    for path in paks(romfs):
+        try:
+            with open(path, 'rb') as f:
+                encrypted, *_ = footer(f)
+                if not encrypted: continue
+                back, version = magic_back(f)
+                if version in LEGACY: continue
+                f.seek(-(back + 17), 2)
+                sources.setdefault(f.read(16), path)
+        except (OSError, ValueError, struct.error): continue
+    return sources
 
 def archive_names(romfs):
     """The shader code archive names ("ShaderArchive-<library>-<format>") the RomFS's manifests list (Unreal's Manifest_UFSFiles_<platform>.txt)"""
@@ -513,7 +550,7 @@ def _inline_candidate(path):
     try:
         with open(path, 'rb') as f: enc, _, _, methods, ver = footer(f)
     except (OSError, ValueError, struct.error): return False
-    if ver != 11 or enc: return False
+    if ver not in (11, 12) or enc: return False
     # IoStore beside it (FINAL FANTASY RESONANCE: FFRS-Switch.pak holds configs only, the shaders are in FFRS-Switch.utoc / .ucas): the decode step's
     if any(f.lower().endswith(('.utoc', '.ucas')) for f in os.listdir(os.path.dirname(path) or '.')): return False
     try: pk = Pak(path)
@@ -530,7 +567,7 @@ def inline_set(pak_paths):
         try:
             with open(p, 'rb') as f: ver = pak_version(f)
         except (OSError, ValueError, struct.error): continue
-        if ver == 11: v11.append(p)
+        if ver in (11, 12): v11.append(p)
     key = tuple(v11)
     if key not in _INLINE: _INLINE[key] = frozenset(v11) if v11 and all(_inline_candidate(p) for p in v11) else frozenset()
     return _INLINE[key]
@@ -568,15 +605,38 @@ def job(romfs, main_nso, work, decode=None):
     Oodle-compressed, two layers, so they need decode (OodleHost: the game's decoder over a pipe) rather than the job"""
     os.makedirs(os.path.join(work, 'archives'), exist_ok=True)
     img, lo, hi = nso_image(main_nso); key = None; listing, recs = [], []
-    tocs = io_shader_tocs(romfs)
-    if tocs and not decode: raise ValueError(f'{tocs[0]}: IoStore shader libraries need the game\'s decoder (decode)')
+    tocs = io_tocs(romfs)
+    libs = [t for t in tocs if t.of_type(IO_SHADER_LIBRARY)]
+    if libs and not decode: raise ValueError(f'{libs[0].path}: IoStore shader libraries need the game\'s decoder (decode)')
     names = archive_names(romfs)
-    for tp in tocs:
-        t = Toc(tp)
+    key_sources = encrypted_pak_indexes(romfs) if libs and any(t.encrypted for t in tocs) else {}
+    io_keys = {}
+    def keyed(toc):
+        if toc.encrypted and toc.key is None:
+            guid = toc.key_guid
+            if guid not in io_keys:
+                pak = key_sources.get(guid)
+                if pak is None: raise ValueError(f'{toc.path}: the container is encrypted and no key was given (no pak index with the same encryption GUID)')
+                k = find_key(img, lo, hi, pak)
+                if k is None: raise ValueError(f'{pak}: the index is encrypted and no window of main decrypts it')
+                io_keys[guid] = k
+            toc.key = io_keys[guid]
+        return toc
+    chunk = {}
+    for t in reversed(tocs):
+        for k, c in enumerate(t.ids): chunk.setdefault(c, (t, k))
+    def group_owner(cid):
+        if cid in chunk:
+            owner, index = chunk[cid]
+            return keyed(owner), index
+    seen = set()
+    for t in reversed(tocs):
         for i in t.of_type(IO_SHADER_LIBRARY):
-            name = io_library_name(t, i, names) + '.ushaderbytecode'; b = io_archive(t, i, decode)
+            if t.ids[i] in seen: continue
+            seen.add(t.ids[i])
+            name = io_library_name(t, i, names) + '.ushaderbytecode'; b = io_archive(keyed(t), i, decode, group_owner)
             open(os.path.join(work, 'archives', name), 'wb').write(b)
-            listing.append(dict(name=name, pak=os.path.relpath(tp, romfs), path=f'chunk {t.ids[i].hex()}', shaders=len(archive(b)['shaders']), compressed=0, compression='IoStore, decoded'))
+            listing.append(dict(name=name, pak=os.path.relpath(t.path, romfs), path=f'chunk {t.ids[i].hex()}', shaders=len(archive(b)['shaders']), compressed=0, compression='IoStore, decoded'))
     for pak in unreal_paks(romfs, legacy=False):
         with open(pak, 'rb') as f: enc = footer(f)[0]
         if enc and key is None:
@@ -617,16 +677,41 @@ def finish(work, out):
         tmp = os.path.join(out, x['name'] + '.partial'); open(tmp, 'wb').write(decoded_archive(src, raws)); os.replace(tmp, os.path.join(out, x['name']))
     return [x['name'] for x in meta['archives']]
 
+CTL_MAGIC = b'\x34\x12\x76\x98'
+CTL_NVN2 = CTL_MAGIC + b'\xc9\0\0\0'
+MAXWELL_SECTION_MIN = 0x708
+
+def _maxwell_sections(s, k, control_size=None):
+    if k < 8 or k + MAXWELL_SECTION_MIN > len(s): return None
+    nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
+    if control_size is not None and nctl != control_size: return None
+    c = k - 4 - ncode
+    if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
+    return s[k:k + nctl], s[c:c + ncode]
+
 def lslg(s):
     """A decoded Switch shader (LSLG): 'LSLG', a stage tag (SV vertex, SP pixel, SC compute, ...), a header with the shader's source name, then u32 code length, the code area,
     u32 control length and the control section (0x880 bytes), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
     if s[:4] != b'LSLG': return None
-    k = s.find(b'\x34\x12\x76\x98')
-    if k < 8: return None
-    nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
-    c = k - 4 - ncode
-    if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
-    return s[4:6].decode('latin1'), s[k:k + nctl], s[c:c + ncode]
+    sections = _maxwell_sections(s, s.find(CTL_MAGIC))
+    if sections is None: return None
+    return s[4:6].decode('latin1'), *sections
+
+def raw_record(s):
+    """A decoded Switch shader in the untagged layout (UE 4.27 and UE 5.5/5.6 IoStore libraries, ported from seedds/nxnative). Code and control use the same length fields as LSLG,
+    with the control section's own +0x20 length (>= 0x880, larger when NV assembly text follows +0x878) matching its record length. The stage comes from the archive's frequency."""
+    if s[:4] == b'LSLG': return None
+    found = None
+    for marker in re.finditer(CTL_MAGIC, s):
+        k = marker.start()
+        if s[k:k + 8] == CTL_NVN2: continue
+        sections = _maxwell_sections(s, k)
+        if sections is None: continue
+        ctl = sections[0]
+        if len(ctl) < 0x880 or struct.unpack_from('<I', ctl, 0x20)[0] != len(ctl): continue
+        if found is not None: return None
+        found = sections
+    return found
 
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''

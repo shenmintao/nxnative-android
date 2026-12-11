@@ -1,0 +1,9 @@
+# Professor Layton and the New World of Steam on Android (keys in docs/ARCHITECTURE.md "Game profiles on Android")
+# Unreal Engine 5.5/5.6 (IoStore), NVN 55.15, SDK 21.4.2, update 1.0.1 (v65536). Profile constants ported from upstream seedds/nxnative (f8360417).
+# Verified 2026-12-12 on Lenovo TB323FU (SM8850P / Adreno 840, Android 16, balanced mode, handheld 720p): boots to language selection screen (zh-Hans, 60 fps via fps_locks.tsv,
+# 3,300+ frames, GPU p50 1.87 ms, footprint 913 MiB, 0 [RED], 0 audio underruns). Full gameplay/puzzles not yet soak-tested.
+status	boots
+tested	v65536 Lenovo TB323FU (SM8850P / Adreno 840, Android 16)
+package	org.nx2a.laytonsteam
+orientation	landscape
+requires	bcn

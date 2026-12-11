@@ -1,0 +1,5 @@
+# Unreal Engine's allocator on a host malloc zone (nxnative/dm/host/hle_uemalloc.c; dm/games/game.py writes DM_GAME_UE_MALLOC).
+#	build	what	layout	obj	vtable	cut	[pub_global	pub_ptr]
+# Professor Layton and the New World of Steam 1.0.1: static FMallocBinned3 at main+0x9b1a6c8, vtable main+0x813a9d0 (UE 5.5/5.6, getter slot 26 -> UE5_6), ctor call cut at main+0x21c4e8.
+# The cut ctor tail (main+0x8ef68..0x8ef80) also publishes GMalloc (main+0x9abce08) = this and *(main+0x9ae90c8) = &GMalloc.
+cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	Professor Layton and the New World of Steam 1.0.1	UE5_6	0x9b1a6c8	0x813a9d0	0x21c4e8	0x9abce08	0x9ae90c8

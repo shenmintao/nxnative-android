@@ -1785,12 +1785,17 @@ def ue_shaders(d, label, version=2):
     records = uepak.archive_v1_shaders(d) if version == 1 else decoded_v2()
     for i, (record, fr) in enumerate(records):
         rec = uepak.lslg(record)
-        if not rec: red(f'{label}: shader {i} is not an LSLG record')
-        tag, ctl, code = rec; st = UE_TAG.get(tag)
-        if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
+        if rec:
+            tag, ctl, code = rec; st = UE_TAG.get(tag)
+            if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
+        else:
+            sections = uepak.raw_record(record)
+            if sections is None: red(f'{label}: shader {i} has no recognized Unreal shader record layout')
+            ctl, code = sections; st = uepak.FREQ.get(fr)
+            if not st: red(f'{label}: shader {i} has frequency {fr}')
         why = check(label, st, ctl, code)
         if why: red(f'{label}: shader {i} ({st}): {why}')
-        out.append((f'{label}#UE{i}', st, ctl, code))
+        out.append((f'{label}#UE{i}', st, bytes(ctl), bytes(code)))
     return out
 
 def var_pairs(found):

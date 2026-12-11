@@ -102,17 +102,20 @@ def build_table(g, fname):
     path = g.dir / fname
     if not path.is_file(): return []
     macro, cols, kinds = BUILD_TABLES[fname]; rows = []
+    extra = ('pub_global', 'pub_ptr') if fname == 'ue_malloc.tsv' else ()
     for n, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
         if not line.strip() or line.startswith('#'): continue
         c = line.split('\t')
-        if len(c) != len(cols): raise SystemExit(f'{path}:{n}: {len(c)} columns, want {len(cols)} ({", ".join(cols)})')
+        if len(c) != len(cols) and not (extra and len(c) == len(cols) + len(extra)):
+            raise SystemExit(f'{path}:{n}: {len(c)} columns, want {len(cols)} ({", ".join(cols)})')
+        all_cols = cols + extra
         if not re.fullmatch(r'[0-9a-f]{32}', c[0]): raise SystemExit(f'{path}:{n}: build {c[0]!r} is not a 32-digit main build ID')
         kind = c[4] if fname == 'fps_locks.tsv' else c[2]
         if kind not in kinds: raise SystemExit(f'{path}:{n}: {kind!r} is not one of {", ".join(kinds)}')
         for i, v in enumerate(c):
             if i in (0, 1) or v == kind: continue
             try: int(v, 0)
-            except ValueError: raise SystemExit(f'{path}:{n}: {cols[i]} {v!r} is not a number') from None
+            except ValueError: raise SystemExit(f'{path}:{n}: {all_cols[i]} {v!r} is not a number') from None
         rows.append(c)
     return rows
 

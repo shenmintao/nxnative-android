@@ -719,6 +719,33 @@ HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save d
 HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size: 256 MB data + 256 MB journal", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
     if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
 }
+HLE_FORCE("_ZN2nn2fs18GetCacheStorageMaxEPiPl", "fsp-srv; cache storage limits (ported from seedds/nxnative)", Result, h_fs_CacheMax, int *index, int64_t *size) {
+    int idx = 1; int64_t sz = 256 << 20;
+    const char *nacp = getenv("DM_CONTROL_NACP");
+    char alt[1100];
+    if (!nacp || !*nacp) {
+        const char *rom = getenv("DM_ROMFS");
+        if (rom && *rom) {
+            const char *sl = strrchr(rom, '/');
+            if (sl && snprintf(alt, sizeof alt, "%.*s/control.nacp", (int)(sl - rom), rom) < (int)sizeof alt) nacp = alt;
+        }
+    }
+    if (nacp && *nacp) {
+        FILE *f = fopen(nacp, "rb");
+        if (f) {
+            uint8_t c[10];
+            if (!fseeko(f, 0x3180, SEEK_SET) && fread(c, 1, sizeof c, f) == sizeof c) {
+                memcpy(&sz, c, sizeof sz);
+                idx = c[8] | (c[9] << 8);
+            }
+            fclose(f);
+        }
+    }
+    if (index) *index = idx;
+    if (size) *size = sz;
+    LOG("fs cache storage max: index %d, %lld bytes of data and journal", idx, (long long)sz);
+    return RES_OK;
+}
 HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size: 256 MB data + 256 MB journal", Result, h_fs_CacheSize, int64_t *size, int64_t *journal, int index) {
     (void)index; if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
 }

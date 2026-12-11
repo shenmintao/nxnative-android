@@ -26,6 +26,7 @@ typedef struct {
     struct { gbuf *b; void *ptr; uint64_t size; } q[QMAX]; _Atomic uint32_t q_head, q_tail;   // Pending: written by the game side, read by the output side (see h_au_Append)
     gbuf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side
     uint64_t pos;                      // Bytes already played of the current block
+    _Atomic uint64_t played_bytes;     // Total PCM bytes consumed by the output side (GetAudioOutPlayedSampleCount)
     AudioUnit au;
     _Atomic int backend;               // BK_*: lifecycle writes hold g_aos_lock; device callbacks and the silent sink read it without that lock
     pthread_t null_th; _Atomic int null_run;
@@ -106,6 +107,7 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
         if (bp) memcpy(dst, bp + a->pos, k); else memset(dst, 0, k);
         if (!a->heard && bp) for (uint64_t i = 0; i < k; i++) if (dst[i]) { a->heard = 1; break; }
         dst += k; n -= k; a->pos += k;
+        atomic_fetch_add_explicit(&a->played_bytes, k, memory_order_relaxed);
         if (a->pos >= bs) {
             uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
             uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
@@ -446,6 +448,10 @@ HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "playback state", i
 HLE_FORCE("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", "buffers appended and not yet played to the end (the one playing included)", unsigned, h_au_BufCount, const void *g) {
     aout *a = ao(g);
     return atomic_load_explicit(&a->q_tail, memory_order_acquire) - atomic_load_explicit(&a->q_head, memory_order_acquire);
+}
+HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "played PCM sample frames (ported from seedds/nxnative)", uint64_t, h_au_Played, const void *g) {
+    aout *a = ao(g);
+    return atomic_load_explicit(&a->played_bytes, memory_order_relaxed) / (sizeof(int16_t) * (uint64_t)a->ch);
 }
 HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
 HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }

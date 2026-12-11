@@ -226,8 +226,8 @@ def registered_patches():
     for n, p in enumerate([DM / 'tools/sdk_patches.py'] + sorted((DM / 'games').glob('*/patches.py'))):
         spec = importlib.util.spec_from_file_location(f'porter_patches_{n}', p); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         rel = p.relative_to(DM.parent).as_posix()
-        for kind in ('CUTS', 'OBS', 'FRAME_STEP'):
-            for bid, v in getattr(m, kind, {}).items(): out.setdefault(bid, (rel, []))[1].extend(['frame step stubs'] if kind == 'FRAME_STEP' else [x[3] for x in v])
+        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS'):
+            for bid, v in getattr(m, kind, {}).items(): out.setdefault(bid, (rel, []))[1].extend(['frame step stubs' if kind == 'FRAME_STEP' else 'stubs'] if kind in ('FRAME_STEP', 'STUBS') else [x[3] for x in v])
     return out
 
 

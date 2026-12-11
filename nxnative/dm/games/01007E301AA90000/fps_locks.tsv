@@ -1,0 +1,6 @@
+# Engine frame limits kept in game memory that the host raises to the frame-rate target (nxnative/dm/host/hle_fpslock.c; dm/games/game.py writes DM_GAME_FPS_LOCKS).
+#	build	what	ptr_off	field	kind	copies	ptr2
+# Professor Layton and the New World of Steam 1.0.1: Unreal Engine 5.5/5.6 TAutoConsoleVariable<float> t.MaxFPS (object main+0x9fd7ac0, AsVariableFloat pointer at +0x10 = 0x9fd7ad0)
+# and TAutoConsoleVariable<int32> rhi.SyncInterval (object main+0xa021fb8, AsVariableInt pointer at +0x10 = 0xa021fc8); game thread + render thread consecutive copies.
+cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	Unreal t.MaxFPS	0x9fd7ad0	0x0	FPS_F32	2	0
+cfeb7d84b13a6ab5c49ad4eb4ab2ce3a	Unreal rhi.SyncInterval	0xa021fc8	0x0	VSYNCS_I32	2	0

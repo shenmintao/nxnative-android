@@ -30,7 +30,7 @@ static const struct { int nslot, malloc_, try_malloc, realloc_, try_realloc, fre
     [UE4_27] = { 21, 3, 4, 5, 6, 7, 8, 9, { 10, 12 }, { 11, 16 } },
     [UE5_6] = { 32, 6, 7, 8, 9, 10, 13, 14, { 15, 19 }, { 16, 17, 18, 23 } },   // trim: Trim, ClearAndDisableTLSCaches; nothing: Setup/Mark TLS caches, DumpAllocatorStats
 };
-static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; } k_ue[] = {
+static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut, pub_global, pub_ptr; } k_ue[] = {
 #ifdef DM_GAME_UE_MALLOC
     DM_GAME_UE_MALLOC   // the profile's ue_malloc.tsv (dm/games/game.py)
 #else
@@ -197,6 +197,10 @@ void dm_ue_malloc_install(void) {
             g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = k_ue[k].what;
             if (!k_ue[k].obj) { gate_obs_set(OBS_UE_MALLOC, obj_made); continue; }
             *(void **)(b + k_ue[k].obj) = g_vt;
+            if (k_ue[k].pub_global) {
+                *(void **)(b + k_ue[k].pub_global) = b + k_ue[k].obj;
+                if (k_ue[k].pub_ptr) *(void **)(b + k_ue[k].pub_ptr) = b + k_ue[k].pub_global;
+            }
             LOG("%s: Unreal's allocator (FMallocBinned3 at main+%#llx) runs on a host malloc zone", k_ue[k].what, (unsigned long long)k_ue[k].obj);
         }
 }
