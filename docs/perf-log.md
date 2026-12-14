@@ -2432,6 +2432,14 @@ Readable vendor thermal/performance configurations are archived with source path
 - 结果：均锁定 60.00 fps（0 掉帧），但 GPU p50 **14.18–14.20 ms** vs 原版 14.17–14.20 ms（**+0.01 ms，无 GPU 收益**）；内存占用降 ~43–53 MiB（1381 → 1328–1338 MiB），驱动管线缓存 10 → 9.3 MB，截图画质正常。
 - 结论：Adreno 840 驱动已内置同等级 SPIR-V 优化，`spirv-opt -O` 无整帧/GPU 收益且显著增加转包耗时（+7.5 min），按规则不默认开启；设备已恢复原版 `shaders.dmsv` 与默认 `env.txt`。
 
+### Fire Emblem：高通 SGSR 2（2-Pass）替代 NVN2 DLSS 去抖与简体中文，2026-12-14
+
+- 现象与根因：用户反馈画面抖动；实测日志确认游戏每帧向 NVN2 DLSS 传入 `960×540 → 1920×1080`（`B10G11R11_UFLOAT`）、Halton(2,3) `jitter ∈ [-0.5, +0.5]`、反向深度与低分辨率运动向量（`mv_scale=(960,540)`，`flags=0x2000000a`），原 `dlss_eval` 直接 `vkCmdBlitImage` 忽略 `jitter` 与时域重建，导致 3D 画面相对 UI（`0.00 px`）产生 `1.45–2.97 px` 高频抖动与锯齿。
+- 符号标定：5 帧连拍 1D 砖缝质心实测，`0,0` 原始 blit 偏移 `1.45/1.85 px`，`(-1,-1)` 翻倍至 `3.65/4.90 px`，`(+1,+1)` 降至 `±0.15 px`（与高通 SGSR 2 / MetalFX 同向）。
+- 改动：移植高通官方开源 SGSR 2 2-Pass 片段管线（`SnapdragonGameStudios/snapdragon-gsr` BSD-3-Clause：[sgsr2_convert.frag](file:///d:/nxnative-android/nxnative/dm/android/shaders/sgsr2_convert.frag)、[sgsr2_upscale.frag](file:///d:/nxnative-android/nxnative/dm/android/shaders/sgsr2_upscale.frag)、`sgsr2.LICENSE`）至 `gfx_vk_exec_copies.inc`（Pass 1 `960×540` 深度膨胀与运动转换，Pass 2 `1920×1080` FP16 + MRT `B10G11R11` 紧凑历史 + HDR 可逆压缩保护），并在 `settings.tsv` 注册 `DM_VK_DLSS`；将游戏 `env.txt` 切换为 `DM_LANG=zh-Hans`。
+- 结果（TB323FU 均衡模式 1080p 底座默认 `env.txt`，`sgsr2_zh1/2` 两轮）：静态 2D 帧间位移 `2.92 → 0.01–0.04 px`，拉普拉斯锐度 `42.6 → 92.0`，边缘锯齿消除；**GPU p50 `15.09–15.12 ms`**（仅 `+0.9 ms`，对比初版单 pass FP32 TAAU `16.39 ms` 省 `1.3 ms`），**连续 10 窗（3,000 帧）0 掉帧、稳锁 60.00 fps（`p99 16.67 ms`、`late 0/64`）**；简体中文字体完整清晰。
+- 结论：保留高通 SGSR 2 作为 NVN2 DLSS 默认后端（`DM_VK_DLSS=spatial|blit` 可回退），56 项架构/配置/Switch 2/Vulkan 单测全部通过。
+
 ### 阶段交接（已试过 / 结论 / 下一步），2026-12-12
 
 - 已试过：Switch 2 完整适配（AV1/NVN2/Ampere/SDK 22.2.0）及 Fire Emblem 第 1/2/3 项性能实验（基线、`DM_ADAPTIVE_FPS=0`、`DM_VK_MT_REPLAY=1`、`DM_VK_OCCLUSION=0`、PR #88 跨提交描述符缓存+动态 SSBO+热路径、`DM_VK_DEFER_CLEAR=1`、`spirv-opt -O`）。

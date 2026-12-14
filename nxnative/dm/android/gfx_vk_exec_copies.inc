@@ -451,7 +451,398 @@ static void clear_tex(const p_clear_tex *c) {
     else { VkClearDepthStencilValue v = {c->c.f[0], c->c.u[1]}; rg.aspectMask = im->aspect; vkCmdClearDepthStencilImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &rg); }
     vk_img_barrier_all(cb);
 }
-// NVN2 DLSS evaluation fallback on Android Vulkan: linear blit from the input color subrectangle to the output color subrectangle.
+// NVN2 DLSS evaluation on Android Vulkan: Qualcomm Snapdragon Game Super Resolution 2 (SGSR 2)
+// two-pass fragment pipeline (sgsr2_convert.frag at input resolution + sgsr2_upscale.frag at output
+// resolution with MRT history output), falling back to linear blit (copy_t2t) when unavailable.
+// DM_VK_DLSS=sgsr2|2 (default): SGSR 2 temporal upscaler; spatial|1: un-jittered single-frame; blit|0: raw linear blit.
+#include "sgsr2_convert_frag.spv.h"
+#include "sgsr2_upscale_frag.spv.h"
+enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
+enum { DLSS_SGSR2_KEEP = 8 };
+typedef struct {
+    uint64_t net, used;
+    uint32_t iw, ih, hw, hh;
+    VkFormat hfmt;
+    int idx, fresh;
+    // Pass 1 intermediate (iw x ih, RGBA16F: Motion.xy, DepthClip.z, ReactiveBias.w)
+    VkImage mda_img;
+    VkDeviceMemory mda_mem;
+    void *mda_sub;
+    VkImageView mda_view;
+    // Pass 2 ping-pong history (hw x hh, matching dst format when B10G11R11 else RGBA16F)
+    VkImage hist_img[2];
+    VkDeviceMemory hist_mem[2];
+    void *hist_sub[2];
+    VkImageView hist_view[2];
+} dlss_sgsr2_t;
+static struct {
+    VkPipelineLayout conv_pl, up_pl;
+    VkDescriptorSetLayout conv_dsl, up_dsl;
+    VkSampler samp_lin, samp_near;
+    VkShaderModule vs, conv_fs, up_fs;
+    VkPipeline conv_pipe;
+    int bad;
+    VkFormat dst_f[8], hist_f[8];
+    VkPipeline up_p[8];
+    int n;
+    dlss_sgsr2_t h[DLSS_SGSR2_KEEP];
+    uint64_t tick;
+} g_dlss;
+
+typedef struct {
+    float inRect[4], mvRect[4], auxRect[4], outMeta[4];
+    uint32_t flags[4];
+} sgsr2_conv_push_t;
+typedef struct {
+    float inRect[4], outRect[4], rcpSizes[4], jitterScale[4], blendMeta[4];
+} sgsr2_up_push_t;
+_Static_assert(sizeof(sgsr2_conv_push_t) == 80, "sgsr2_conv_push_t fits 128-byte push constant minimum");
+_Static_assert(sizeof(sgsr2_up_push_t) == 80, "sgsr2_up_push_t fits 128-byte push constant minimum");
+
+static void dlss_sgsr2_drop(dlss_sgsr2_t *e) {
+    if (e->mda_view) vk_defer_free_view(e->mda_view);
+    if (e->mda_img) {
+        if (e->mda_sub) vk_defer_free_image_sub(e->mda_img, e->mda_sub);
+        else vk_defer_free_image(e->mda_img, e->mda_mem);
+    }
+    for (int k = 0; k < 2; k++) {
+        if (e->hist_view[k]) vk_defer_free_view(e->hist_view[k]);
+        if (e->hist_img[k]) {
+            if (e->hist_sub[k]) vk_defer_free_image_sub(e->hist_img[k], e->hist_sub[k]);
+            else vk_defer_free_image(e->hist_img[k], e->hist_mem[k]);
+        }
+    }
+    memset(e, 0, sizeof *e);
+}
+
+static int dlss_make_rt_image(VkCommandBuffer cb, uint32_t w, uint32_t h, VkFormat fmt,
+                              VkImage *out_img, VkDeviceMemory *out_mem, void **out_sub, VkImageView *out_view) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, 1,
+        VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkResult r = vkCreateImage(V.dev, &ci, NULL, out_img);
+    if (r == VK_ERROR_DEVICE_LOST) VKCHK(r);
+    if (r) return 0;
+    VkMemoryRequirements rq; vkGetImageMemoryRequirements(V.dev, *out_img, &rq);
+    VkDeviceSize off;
+    *out_mem = vk_image_memory(&rq, vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), &off, out_sub);
+    if (!*out_mem) { vkDestroyImage(V.dev, *out_img, NULL); *out_img = VK_NULL_HANDLE; return 0; }
+    r = vkBindImageMemory(V.dev, *out_img, *out_mem, off);
+    if (r == VK_ERROR_DEVICE_LOST) VKCHK(r);
+    if (r) return 0;
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, *out_img, VK_IMAGE_VIEW_TYPE_2D, fmt,
+        {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(V.dev, &vi, NULL, out_view)) return 0;
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        *out_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    return 1;
+}
+
+static dlss_sgsr2_t *dlss_sgsr2_get(VkCommandBuffer cb, uint64_t net, uint32_t iw, uint32_t ih, uint32_t hw, uint32_t hh, VkFormat hfmt) {
+    int slot = -1;
+    for (int i = 0; i < DLSS_SGSR2_KEEP; i++) {
+        if (g_dlss.h[i].hist_img[0] && g_dlss.h[i].net == net && g_dlss.h[i].hw == hw && g_dlss.h[i].hh == hh && g_dlss.h[i].hfmt == hfmt) {
+            dlss_sgsr2_t *e = &g_dlss.h[i];
+            // Dynamic input resolution: resize only the small Pass 1 MDA buffer while keeping 1080p history intact
+            if (e->iw != iw || e->ih != ih) {
+                if (e->mda_view) { vk_defer_free_view(e->mda_view); e->mda_view = VK_NULL_HANDLE; }
+                if (e->mda_img) {
+                    if (e->mda_sub) vk_defer_free_image_sub(e->mda_img, e->mda_sub);
+                    else vk_defer_free_image(e->mda_img, e->mda_mem);
+                    e->mda_img = VK_NULL_HANDLE; e->mda_mem = VK_NULL_HANDLE; e->mda_sub = NULL;
+                }
+                if (!dlss_make_rt_image(cb, iw, ih, VK_FORMAT_R16G16B16A16_SFLOAT, &e->mda_img, &e->mda_mem, &e->mda_sub, &e->mda_view)) {
+                    dlss_sgsr2_drop(e); return NULL;
+                }
+                e->iw = iw; e->ih = ih;
+            }
+            e->used = ++g_dlss.tick;
+            return e;
+        }
+        if (slot < 0 || !g_dlss.h[i].hist_img[0] || (g_dlss.h[slot].hist_img[0] && g_dlss.h[i].used < g_dlss.h[slot].used))
+            slot = i;
+    }
+    dlss_sgsr2_t *e = &g_dlss.h[slot];
+    if (e->hist_img[0] || e->mda_img) dlss_sgsr2_drop(e);
+    if (!dlss_make_rt_image(cb, iw, ih, VK_FORMAT_R16G16B16A16_SFLOAT, &e->mda_img, &e->mda_mem, &e->mda_sub, &e->mda_view)) {
+        dlss_sgsr2_drop(e); return NULL;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (!dlss_make_rt_image(cb, hw, hh, hfmt, &e->hist_img[k], &e->hist_mem[k], &e->hist_sub[k], &e->hist_view[k])) {
+            dlss_sgsr2_drop(e); return NULL;
+        }
+    }
+    e->net = net; e->iw = iw; e->ih = ih; e->hw = hw; e->hh = hh; e->hfmt = hfmt;
+    e->idx = 0; e->fresh = 1; e->used = ++g_dlss.tick;
+    return e;
+}
+
+static int dlss_sgsr2_init_common(void) {
+    if (g_dlss.conv_pipe) return 1;
+    if (g_dlss.bad || !V.has_dynrender) return 0;
+    void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *b, uint32_t n);
+    VkDescriptorSetLayoutBinding b3[3];
+    for (uint32_t i = 0; i < 3; i++)
+        b3[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 3, b3};
+    VkResult r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_dlss.conv_dsl);
+    if (!r) { vk_dsl_register(g_dlss.conv_dsl, b3, 3); r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_dlss.up_dsl); }
+    if (!r) vk_dsl_register(g_dlss.up_dsl, b3, 3);
+    VkPushConstantRange pr_c = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sgsr2_conv_push_t)};
+    VkPushConstantRange pr_u = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sgsr2_up_push_t)};
+    VkPipelineLayoutCreateInfo pl_c = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_dlss.conv_dsl, 1, &pr_c};
+    VkPipelineLayoutCreateInfo pl_u = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_dlss.up_dsl, 1, &pr_u};
+    if (!r) r = vkCreatePipelineLayout(V.dev, &pl_c, NULL, &g_dlss.conv_pl);
+    if (!r) r = vkCreatePipelineLayout(V.dev, &pl_u, NULL, &g_dlss.up_pl);
+    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, NULL, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    if (!r) r = vkCreateSampler(V.dev, &si, NULL, &g_dlss.samp_lin);
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    if (!r) r = vkCreateSampler(V.dev, &si, NULL, &g_dlss.samp_near);
+    VkShaderModuleCreateInfo vi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof maskclear_vert_spv, maskclear_vert_spv};
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof sgsr2_convert_frag_spv, sgsr2_convert_frag_spv};
+    VkShaderModuleCreateInfo ui = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof sgsr2_upscale_frag_spv, sgsr2_upscale_frag_spv};
+    if (!r) r = vkCreateShaderModule(V.dev, &vi, NULL, &g_dlss.vs);
+    if (!r) r = vkCreateShaderModule(V.dev, &ci, NULL, &g_dlss.conv_fs);
+    if (!r) r = vkCreateShaderModule(V.dev, &ui, NULL, &g_dlss.up_fs);
+    if (!r) {
+        VkPipelineShaderStageCreateInfo ss[2] = {
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_dlss.vs, "main", NULL},
+            {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_dlss.conv_fs, "main", NULL}};
+        VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0};
+        VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+        VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, 0, 0, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0, 0, 0, 0, 1.0f};
+        VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT};
+        VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        VkPipelineColorBlendAttachmentState cba = {0, 0, 0, 0, 0, 0, 0, 0xf};
+        VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &cba, {0, 0, 0, 0}};
+        VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
+        VkFormat mfmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &mfmt};
+        VkGraphicsPipelineCreateInfo pci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci, 0, 2, ss, &vin, &ia, NULL, &vs, &rs, &ms, &ds, &cb, &dy, g_dlss.conv_pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+        r = vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &pci, NULL, &g_dlss.conv_pipe);
+        vk_pipeline_cache_changed();
+    }
+    if (r) { g_dlss.bad = 1; VKRED_ONCE(183, "DLSS SGSR2: setup failed (%d): falling back to linear blit", r); return 0; }
+    return 1;
+}
+
+static VkPipeline dlss_sgsr2_up_pipeline(VkFormat dst_fmt, VkFormat hist_fmt) {
+    if (!dlss_sgsr2_init_common()) return VK_NULL_HANDLE;
+    for (int i = 0; i < g_dlss.n; i++) if (g_dlss.dst_f[i] == dst_fmt && g_dlss.hist_f[i] == hist_fmt) return g_dlss.up_p[i];
+    if (g_dlss.n == 8) return VK_NULL_HANDLE;
+    VkPipelineShaderStageCreateInfo ss[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_dlss.vs, "main", NULL},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_dlss.up_fs, "main", NULL}};
+    VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0};
+    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, 0, 0, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0, 0, 0, 0, 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba[2] = {{0, 0, 0, 0, 0, 0, 0, 0xf}, {0, 0, 0, 0, 0, 0, 0, 0xf}};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 2, cba, {0, 0, 0, 0}};
+    VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0, 2, dyn};
+    VkFormat fmts[2] = {dst_fmt, hist_fmt};
+    VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 2, fmts};
+    VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci, 0, 2, ss, &vin, &ia, NULL, &vs, &rs, &ms, &ds, &cb, &dy, g_dlss.up_pl, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1};
+    VkPipeline p = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(V.dev, V.pcache, 1, &ci, NULL, &p)) {
+        VKRED_ONCE(184, "DLSS SGSR2: no upscale pipeline for format %d: falling back to linear blit", dst_fmt);
+        p = VK_NULL_HANDLE;
+    }
+    vk_pipeline_cache_changed();
+    g_dlss.dst_f[g_dlss.n] = dst_fmt; g_dlss.hist_f[g_dlss.n] = hist_fmt; g_dlss.up_p[g_dlss.n++] = p;
+    return p;
+}
+
+static int dlss_mode_get(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("DM_VK_DLSS");
+        if (!e || !*e || !strcmp(e, "sgsr2") || !strcmp(e, "taa") || !strcmp(e, "2")) mode = 2;
+        else if (!strcmp(e, "spatial") || !strcmp(e, "1")) mode = 1;
+        else mode = 0;
+    }
+    return mode;
+}
+
+static void dlss_signs_get(float s[4]) {
+    static int init;
+    // Verified on NVN2 (Fire Emblem Fortune's Weave): jitterOffset is added to input UV (+1,+1), matching Qualcomm SGSR 2 and MetalFX.
+    static float v[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (!init) {
+        init = 1;
+        const char *e = getenv("DM_VK_DLSS_SIGN");
+        if (e && *e) {
+            float a, b, c, d;
+            if (sscanf(e, "%f,%f,%f,%f", &a, &b, &c, &d) == 4) { v[0] = a; v[1] = b; v[2] = c; v[3] = d; }
+        }
+    }
+    memcpy(s, v, sizeof v);
+}
+
+static int dlss_eval_sgsr2(const p_dlss *p, int iw, int ih, int ow, int oh, int spatial_only) {
+    const tex_t *src = p->tex[DLSS_COLOR], *dst = p->tex[DLSS_OUTPUT];
+    const tex_t *dep = p->tex[DLSS_DEPTH], *mot = p->tex[DLSS_MOTION], *bias = p->tex[DLSS_BIAS];
+    if (!V.has_dynrender || src == dst) return 0;
+    const vkfmt_t *sf = vk_fmt(src->d.format), *df = vk_fmt(dst->d.format);
+    if (!sf || !df || sf->is_int || df->is_int || sf->compressed || df->compressed || sf->dec || df->dec) return 0;
+    VkFormatProperties sp, dp;
+    vkGetPhysicalDeviceFormatProperties(V.pd, sf->vk, &sp);
+    vkGetPhysicalDeviceFormatProperties(V.pd, df->vk, &dp);
+    if (!(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+        !(dp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return 0;
+    // Use compact 4 B/px B10G11R11 history when dst is B10G11R11 (halves 1080p write bandwidth); RGBA16F otherwise (preserves alpha & linear HDR).
+    VkFormat hfmt = (df->vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+                     (dp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+                    ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+
+    vk_end_pass();
+    vkimg_t *src_im = NULL, *dst_im = vk_tex_lossless(dst), *dep_im = NULL, *mot_im = NULL, *bias_im = NULL;
+    if (!dst_im || dst_im->samples > 1 || dst_im->d > 1 || dst_im->layers > 1 || dst_im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return 0;
+    VkImageView sv = vk_tex_view(src, NULL, 1, 0, 0, &src_im);
+    VkImageView dv = vk_img_view(dst_im, df->vk, 0, 0, 1);
+    if (!sv || !dv || !src_im || src_im == dst_im || src_im->samples > 1) return 0;
+    VkPipeline up_pipe = dlss_sgsr2_up_pipeline(df->vk, hfmt);
+    if (!up_pipe) return 0;
+
+    int ox = p->base[DLSS_OUTPUT][0], oy = p->base[DLSS_OUTPUT][1];
+    if (ox < 0 || oy < 0 || ox + ow > (int)dst_im->w || oy + oh > (int)dst_im->h) return 0;
+    int sx = p->base[DLSS_COLOR][0], sy = p->base[DLSS_COLOR][1];
+    if (sx < 0 || sy < 0 || sx + iw > (int)src_im->w || sy + ih > (int)src_im->h) return 0;
+
+    uint32_t hw = (uint32_t)(ox + ow), hh = (uint32_t)(oy + oh);
+    VkCommandBuffer cb = vk_cmd();
+    dlss_sgsr2_t *st = dlss_sgsr2_get(cb, p->net, (uint32_t)iw, (uint32_t)ih, hw, hh, hfmt);
+    if (!st) return 0;
+
+    VkImageView dep_v = VK_NULL_HANDLE, mot_v = VK_NULL_HANDLE, bias_v = VK_NULL_HANDLE;
+    if (!spatial_only && dep && dep->magic == MAGIC('T', 'E', 'X', 0)) dep_v = vk_tex_view(dep, NULL, 1, 0, 0, &dep_im);
+    if (!spatial_only && mot && mot->magic == MAGIC('T', 'E', 'X', 0)) mot_v = vk_tex_view(mot, NULL, 1, 0, 0, &mot_im);
+    if (!spatial_only && bias && bias->magic == MAGIC('T', 'E', 'X', 0)) bias_v = vk_tex_view(bias, NULL, 1, 0, 0, &bias_im);
+
+    vk_watch(src_im, "DLSS color"); vk_watch(dst_im, "DLSS output");
+    vk_tex_prepare(cb, src_im); vk_tex_prepare(cb, dst_im);
+    if (dep_im) vk_tex_prepare(cb, dep_im);
+    if (mot_im) vk_tex_prepare(cb, mot_im);
+    if (bias_im) vk_tex_prepare(cb, bias_im);
+    vk_img_barrier_all(cb);
+    dst_im->gpu_w = 1;
+
+    float sgn[4]; dlss_signs_get(sgn);
+    VkImageView dummy = vk_dummy_view(1, 0, 0, 0, 0);
+    int reset = spatial_only || p->reset || st->fresh || !mot_v;
+
+    // Pass 1: SGSR 2 Convert at input resolution (iw x ih) -> MotionDepthClipAlphaBuffer (RGBA16F)
+    if (!spatial_only) {
+        VkDescriptorSet cset = vk_alloc_set(g_dlss.conv_dsl);
+        VkDescriptorImageInfo cii[3] = {
+            {g_dlss.samp_near, dep_v  ? dep_v  : dummy, VK_IMAGE_LAYOUT_GENERAL},
+            {g_dlss.samp_near, mot_v  ? mot_v  : dummy, VK_IMAGE_LAYOUT_GENERAL},
+            {g_dlss.samp_near, bias_v ? bias_v : dummy, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet cwr[3];
+        for (uint32_t i = 0; i < 3; i++)
+            cwr[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, cset, i, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cii[i]};
+        vkUpdateDescriptorSets(V.dev, 3, cwr, 0, NULL);
+
+        uint32_t cfl = ((p->flags & DLSS_F_DEPTH_INVERTED) ? 2u : 0u)
+                     | ((p->flags & DLSS_F_MV_LOWRES) ? 4u : 0u)
+                     | (bias_v ? 8u : 0u) | (dep_v ? 16u : 0u) | (mot_v ? 32u : 0u);
+        sgsr2_conv_push_t cpc = {
+            {(float)p->base[DLSS_DEPTH][0], (float)p->base[DLSS_DEPTH][1], (float)iw, (float)ih},
+            {(float)p->base[DLSS_MOTION][0], (float)p->base[DLSS_MOTION][1], p->mv[0] * sgn[2], p->mv[1] * sgn[3]},
+            {(float)p->base[DLSS_BIAS][0], (float)p->base[DLSS_BIAS][1], dep_im ? 1.0f / (float)dep_im->w : 0.0f, dep_im ? 1.0f / (float)dep_im->h : 0.0f},
+            {(float)ow, (float)oh, 0.95f, 0.0f},
+            {cfl, 0u, 0u, 0u},
+        };
+        VkRect2D carea = {{0, 0}, {(uint32_t)iw, (uint32_t)ih}};
+        VkRenderingAttachmentInfo cca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, st->mda_view, VK_IMAGE_LAYOUT_GENERAL,
+            VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingInfo cri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, carea, 1, 0, 1, &cca, NULL, NULL};
+        vkCmdBeginRendering(cb, &cri);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dlss.conv_pipe); S.bound_pipe = VK_NULL_HANDLE;
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dlss.conv_pl, 0, 1, &cset, 0, NULL);
+        VkViewport cvp = {0, 0, (float)iw, (float)ih, 0, 1};
+        vkCmdSetViewport(cb, 0, 1, &cvp);
+        vkCmdSetScissor(cb, 0, 1, &carea);
+        vkCmdPushConstants(cb, g_dlss.conv_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof cpc, &cpc);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+
+        // Tight color-output -> fragment-read barrier on MDA buffer alone (avoids stalling unrelated GPU work)
+        VkImageMemoryBarrier mb = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            st->mda_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &mb);
+    }
+
+    // Pass 2: SGSR 2 Upscale at output resolution (ow x oh) -> MRT (dst, hist_write)
+    int r_idx = st->idx, w_idx = st->idx ^ 1;
+    VkDescriptorSet uset = vk_alloc_set(g_dlss.up_dsl);
+    VkDescriptorImageInfo uii[3] = {
+        {g_dlss.samp_lin,  st->hist_view[r_idx],                     VK_IMAGE_LAYOUT_GENERAL},
+        {g_dlss.samp_lin,  spatial_only ? dummy : st->mda_view,      VK_IMAGE_LAYOUT_GENERAL},
+        {g_dlss.samp_near, sv,                                       VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet uwr[3];
+    for (uint32_t i = 0; i < 3; i++)
+        uwr[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, uset, i, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &uii[i]};
+    vkUpdateDescriptorSets(V.dev, 3, uwr, 0, NULL);
+
+    float sx_ratio = fminf((float)ow / (float)iw, 1.99f);
+    float area_ratio = ((float)ow * (float)oh) / ((float)iw * (float)ih);
+    float scale_factor = fminf(20.0f, area_ratio * area_ratio * area_ratio);
+    sgsr2_up_push_t upc = {
+        {(float)sx, (float)sy, (float)iw, (float)ih},
+        {(float)ox, (float)oy, (float)ow, (float)oh},
+        {1.0f / (float)iw, 1.0f / (float)ih, 1.0f / (float)hw, 1.0f / (float)hh},
+        {p->jitter[0] * sgn[0], p->jitter[1] * sgn[1], sx_ratio, scale_factor},
+        {0.3f, reset ? 1.0f : 0.0f, p->pre_exposure > 0.0f ? p->pre_exposure : 1.0f, spatial_only ? 1.0f : 0.0f},
+    };
+
+    VkRect2D uarea = {{ox, oy}, {(uint32_t)ow, (uint32_t)oh}};
+    int whole_dst = !ox && !oy && (uint32_t)ow == dst_im->w && (uint32_t)oh == dst_im->h;
+    int whole_hist = !ox && !oy && (uint32_t)ow == hw && (uint32_t)oh == hh;
+    VkRenderingAttachmentInfo uca[2] = {
+        {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, dv, VK_IMAGE_LAYOUT_GENERAL, VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED,
+         whole_dst ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE},
+        {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, st->hist_view[w_idx], VK_IMAGE_LAYOUT_GENERAL, VK_RESOLVE_MODE_NONE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED,
+         whole_hist ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE},
+    };
+    VkRenderingInfo uri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, uarea, 1, 0, 2, uca, NULL, NULL};
+    vkCmdBeginRendering(cb, &uri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, up_pipe); S.bound_pipe = VK_NULL_HANDLE;
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dlss.up_pl, 0, 1, &uset, 0, NULL);
+    VkViewport uvp = {0, 0, (float)hw, (float)hh, 0, 1};
+    vkCmdSetViewport(cb, 0, 1, &uvp);
+    vkCmdSetScissor(cb, 0, 1, &uarea);
+    vkCmdPushConstants(cb, g_dlss.up_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof upc, &upc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    g_bc_stale = 1;
+    st->idx = w_idx;
+    st->fresh = 0;
+    vk_img_barrier_all(cb);
+
+    static int once;
+    if (!once++) VKLOG("DLSS evaluate: %s %dx%d (@%d,%d fmt %d) -> %dx%d (@%d,%d fmt %d, hist fmt %d), depth %s, motion %s (scale %.2f,%.2f), bias %s, flags %#x, sign (%.0f,%.0f,%.0f,%.0f)",
+                       spatial_only ? "SGSR2 spatial" : "Qualcomm SGSR2 2-pass",
+                       iw, ih, sx, sy, sf->vk, ow, oh, ox, oy, df->vk, hfmt,
+                       dep_v ? "yes" : "no", mot_v ? "yes" : "no", p->mv[0], p->mv[1],
+                       bias_v ? "yes" : "no", p->flags, sgn[0], sgn[1], sgn[2], sgn[3]);
+    return 1;
+}
+
 static void dlss_eval(const p_dlss *p) {
     const tex_t *src = p->tex[DLSS_COLOR], *dst = p->tex[DLSS_OUTPUT];
     if (!src || !dst || src->magic != MAGIC('T', 'E', 'X', 0) || dst->magic != MAGIC('T', 'E', 'X', 0)) {
@@ -460,6 +851,21 @@ static void dlss_eval(const p_dlss *p) {
     }
     int iw = p->iw > 0 ? p->iw : (int)src->d.width, ih = p->ih > 0 ? p->ih : (int)src->d.height;
     int ow = p->ow > 0 ? p->ow : (int)dst->d.width, oh = p->oh > 0 ? p->oh : (int)dst->d.height;
+    static int dlog = -1, dlog_n;
+    if (dlog < 0) { const char *e = getenv("DM_VK_DLSS_LOG"); dlog = e && atoi(e) != 0; }
+    if (dlog && dlog_n < 24) {
+        dlog_n++;
+        const tex_t *dep = p->tex[DLSS_DEPTH], *mot = p->tex[DLSS_MOTION], *bias = p->tex[DLSS_BIAS];
+        VKLOG("DLSS[%d]: %dx%d->%dx%d jitter=(%.4f,%.4f) mv=(%.3f,%.3f) exp=%.3f rst=%u fl=%#x col=%#x(%ux%u) out=%#x(%ux%u) dep=%#x(%ux%u) mot=%#x(%ux%u) bias=%#x(%ux%u)",
+              dlog_n, iw, ih, ow, oh, p->jitter[0], p->jitter[1], p->mv[0], p->mv[1], p->pre_exposure, p->reset, p->flags,
+              (unsigned)src->d.format, src->d.width, src->d.height,
+              (unsigned)dst->d.format, dst->d.width, dst->d.height,
+              dep ? (unsigned)dep->d.format : 0u, dep ? dep->d.width : 0u, dep ? dep->d.height : 0u,
+              mot ? (unsigned)mot->d.format : 0u, mot ? mot->d.width : 0u, mot ? mot->d.height : 0u,
+              bias ? (unsigned)bias->d.format : 0u, bias ? bias->d.width : 0u, bias ? bias->d.height : 0u);
+    }
+    int mode = dlss_mode_get();
+    if (mode > 0 && dlss_eval_sgsr2(p, iw, ih, ow, oh, mode == 1)) return;
     static int once;
     if (!once++) VKLOG("DLSS evaluate: linear blit %dx%d (@%d,%d) -> %dx%d (@%d,%d)",
                        iw, ih, p->base[DLSS_COLOR][0], p->base[DLSS_COLOR][1], ow, oh, p->base[DLSS_OUTPUT][0], p->base[DLSS_OUTPUT][1]);
