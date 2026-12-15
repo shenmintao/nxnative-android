@@ -21,7 +21,7 @@ typedef struct { nvn_texdesc d; nvn_texlayout L; pool_t *pool; uint8_t *mem; int
 /* IMAGE TYPES */
 static struct { int has_bc,has_astc,has_astc_decode; } V;
 static int errors, copies, prepares, written, landed, restarts, dropped_views, dropped_images, fail_create, active=1, flushed=1;
-static uint64_t g_vk_image_gen;
+static uint64_t g_vk_image_gen, g_pkg_raced;
 pthread_mutex_t g_present_mu=PTHREAD_MUTEX_INITIALIZER;
 static vkimg_t logical;
 static vkfmt_t lossless;
@@ -77,6 +77,7 @@ static void vkCmdCopyBufferToImage(VkCommandBuffer cb,VkBuffer b,VkImage im,VkIm
 static void nvn_dirty_protect(const void *p,size_t n) { assert(p && n); }
 static uint64_t nvn_dirty_now(void) { return 1; }
 static const void *nvn_dirty_span(const void *p,size_t n) { assert(n); return p; }
+static int nvn_dirty_since_span(const void *sp,const void *p,size_t n,uint64_t s) { (void)sp;(void)p;(void)n;(void)s; return 0; }
 static uint64_t linear_pitch(const tex_t *t,const vkfmt_t *f) { (void)t;(void)f; assert(0); return 0; }
 static vkimg_t *vk_tex(const tex_t *t) { assert(t); return &logical; }
 static const vkfmt_t *vk_fmt(int format) { assert(format==0x42); return &lossless; }
@@ -118,7 +119,7 @@ int main(int argc,char **argv) {
     g_astc_shadow=e->source_bytes; reset_records(0); astc_upload(&logical);
     assert(copies==6 && checked==e->bytes && !logical.astc_pending);
     // A known CPU re-upload stays compressed and uses every mip/layer again.
-    reset_records(0);pkg_upload_(&logical,&t,&lossless,1);assert(copies==6 && logical.astc==e && !logical.astc_pending);
+    reset_records(0);pkg_upload_(&logical,&t,&lossless,1,NULL);assert(copies==6 && logical.astc==e && !logical.astc_pending);
     // Compare demotion to original BC, after the guest bytes have been changed.
     size_t offset=0,out=0;
     for(unsigned ly=0;ly<2;ly++)for(unsigned lv=0;lv<3;lv++) {
@@ -142,7 +143,7 @@ int main(int argc,char **argv) {
         unsigned w=7>>lv,h=9>>lv;if(!w)w=1;if(!h)h=1;
         for(unsigned i=0;i<w*h;i++) { memset(expected+out,0,3);expected[out+3]=255;out+=4; }
     }
-    reset_records(1);legacy_order=1;pkg_upload_(&logical,&t,&lossless,1);
+    reset_records(1);legacy_order=1;pkg_upload_(&logical,&t,&lossless,1,NULL);
     assert(copies==6 && checked==out && !logical.astc && !logical.astc_bc && !g_astc_shadow && g_astc_misses==1);
     assert(g_vk_image_gen==2 && dropped_images==2 && g_astc_demotions==2);free(pool.mem);
     // Whole-image quality exceptions retain the original format.

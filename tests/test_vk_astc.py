@@ -33,7 +33,7 @@ class AstcImages(unittest.TestCase):
         bank_code = source[a:source.index('// The sRGB / UNORM twin', a)]
         functions = '\n'.join(function(source, f) for f in (
             'static void bc_target(', 'static void bc_decode(', 'static int image_replace(',
-            'static void astc_upload(', 'static uint64_t pkg_hash(', 'static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_writes) {', 'vkimg_t *vk_tex_lossless('))
+            'static void astc_upload(', 'static uint64_t pkg_hash(', 'static size_t pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_writes, const uint64_t *since) {', 'vkimg_t *vk_tex_lossless('))
         code = (ROOT / 'tests/native/vk_astc.c').read_text(encoding='utf-8')
         code = code.replace('/* IMAGE TYPES */', fmt + '\n' + image).replace('/* BANK FUNCTIONS */', bank_code).replace('/* IMAGE FUNCTIONS */', functions)
         zstd = ROOT / 'nxnative/dm/third_party/zstd'

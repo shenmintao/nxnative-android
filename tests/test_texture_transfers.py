@@ -35,7 +35,7 @@ class TextureTransfers(unittest.TestCase):
         types = between(header, 'typedef struct { VkFormat vk;', 'const vkfmt_t *vk_fmt')
         types += between(header, 'typedef struct vkimg vkimg_t;', 'vkimg_t *vk_tex(')
         functions = between(exe, 'static VkImageSubresourceLayers sub_of(', 'static void copy_b2t(')
-        functions += between(exe, 'enum { CF_MIRROR_X', '// ---------------- the record walker')
+        functions += between(exe, 'enum { CF_MIRROR_X', '// NVN2 DLSS evaluation on Android Vulkan:')
         cls.tmp = tempfile.TemporaryDirectory(prefix='nx2a-transfers-')
         cls.addClassCleanup(cls.tmp.cleanup)
         c = Path(cls.tmp.name) / 'test.c'
