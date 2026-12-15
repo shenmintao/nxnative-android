@@ -53,6 +53,8 @@ static inline int ov_layout_for_size(int width, int height) {
 // pulled to the area's shape. The aspect is the frame's own, or DM_PRESENT_ASPECT's when a mod makes the game draw a wider scene into its 16:9 frame (porter --aspect)
 enum { OV_FIT, OV_FILL, OV_STRETCH, OV_DISPLAY_N };
 int dm_overlay_display(void);   // front_android.c: OV_FIT, OV_FILL or OV_STRETCH
+enum { OV_PAD_AUTO, OV_PAD_POS, OV_PAD_LABEL, OV_PAD_N };   // Face buttons: auto-detected per controller, Nintendo position, or printed label
+int dm_overlay_pad_mode(void);   // front_android.c: OV_PAD_AUTO, OV_PAD_POS or OV_PAD_LABEL
 // The picture's place for a source rectangle cw x ch at aspect ar (0: cw / ch) in an aw x ah area: pic the whole picture (x, y, w, h; Fill's runs past the area),
 // dst its part inside the area, src the part of the source rectangle (from its top left, as shown) that dst shows. Fit's sizes truncate as the present pass always did
 static inline void ov_fit(int mode, double ar, int cw, int ch, int aw, int ah, int pic[4], int dst[4], int src[4]) {
@@ -267,7 +269,7 @@ enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_FPS, OVM_SR, OVM_SHAR
             // OVM_ROW_*: the counter's rows on or off; OVM_POS .. OVM_SIZE: its corner, colour, outline and size, one value on with each press (fpso_step below);
             // OVM_EDIT: the layout editor; OVM_MODE: handheld (performance) or docked (resolution); OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
             // OVM_SR: Super resolution (the present pass upscales the game's picture into a larger window); OVM_SHARP: its Sharpness slider (0 to 100 percent by 25);
-            // OVM_PAD: a controller's face buttons by their position or by their label (front_android.c pad_labels);
+            // OVM_PAD: a controller's face buttons: auto per controller, by position, or by label (front_android.c pad_mode, pad_layout.h);
             // OVM_TOUCH: every touch is the game's own touch screen and the gamepad is not drawn (front_android.c g_set_touch, settings.txt touch=);
             // OVM_MENU_BTN: the on-screen menu button shown or auto-hidden in play (front_android.c dm_menu_btn_autohide)
 #define OVM_TABS 4   // (a power of two: ov_menu_item masks the tab)

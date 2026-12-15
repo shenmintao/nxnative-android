@@ -43,6 +43,7 @@ int dm_menu_btn_available(void) { return 1; }
 int dm_menu_btn_autohide(void) { return 0; }
 int dm_overlay_stick_zone(void) { return 0; }   // (the Stick area row's segments)
 int dm_overlay_display(void) { return 0; }   // (the Display row's segments)
+int dm_overlay_pad_mode(void) { return OV_PAD_AUTO; }   // (the Face buttons row's segments)
 int dm_touch_passthrough(void) { return 0; }
 int dm_save_note(char *s,int n) { if(n)s[0]=0;return OVX_IDLE; }
 ''' + draw + menu + r'''
@@ -129,8 +130,10 @@ typedef struct { int action; float x, y; } AInputEvent;
 #define AMotionEvent_getPointerCount(e) ((void)(e),1u)
 #define AMotionEvent_getX(e,i) ((void)(i),(e)->x)
 #define AMotionEvent_getY(e,i) ((void)(i),(e)->y)
-static _Atomic int g_edit, g_sp_on, g_set_sharp, g_set_opacity = 60, g_set_display;
+static _Atomic int g_edit, g_sp_on, g_set_sharp, g_set_opacity = 60, g_set_display, g_set_labels = OV_PAD_AUTO;
 static void menu_display(int v) { atomic_store(&g_set_display, v); }
+static int pad_mode(void) { return atomic_load(&g_set_labels); }
+static void menu_pad(int v) { atomic_store(&g_set_labels, v < 0 ? 0 : v >= OV_PAD_N ? OV_PAD_N - 1 : v); }
 static int actions, last_action = -1;
 static void dm_overlay_redraw(void) {}
 static void dm_haptics_android_tap(void) {}

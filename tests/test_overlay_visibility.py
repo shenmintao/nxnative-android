@@ -62,7 +62,8 @@ static void dm_haptics_android_set(int on) { (void)on; }
 static void dm_haptics_android_tap(void) {}
 static int dm_opmode(void) { return 0; }
 static void dm_set_opmode(int mode) { (void)mode; }
-static int pad_labels(void) { return 0; }
+static int pad_mode(void) { return atomic_load(&g_set_labels); }
+static void menu_pad(int v) { atomic_store(&g_set_labels, v < 0 ? 0 : v >= OV_PAD_N ? OV_PAD_N - 1 : v); }
 static void menu_tab(int tab) { (void)tab; }
 static void menu_display(int v) { atomic_store(&g_set_display, v); }
 static int fps_opt_press(int item) { (void)item; return 0; }
@@ -100,6 +101,7 @@ static pad_slots g_slots;
 static int g_pad_merge = -1, g_slot_mu, g_ndev_key, key_reads, log_taken, dev_gone[256];
 static struct { int id; char key[64]; } g_dev_key[16];
 static int pad_dev_kind(int id) { return id == 7 || id == -1 ? 0 : id >= 0 && id < 256 && dev_gone[id] ? -1 : 1; }
+static void pad_layout_gone_locked(int id) { (void)id; }
 static void pad_key_now(int id, char *out, size_t n) { key_reads++; snprintf(out, n, "pad-%d", id == 45 ? 44 : id == 46 ? 42 : id); }
 static void log_line(const char *f, ...) { if (strstr(f, "are taken")) log_taken++; }
 static int32_t touch_sticks[4];
@@ -139,7 +141,7 @@ static int64_t mono_ns(void) { return fake_ns; }
 static void dm_haptics_android_device(int id) { vibration = id; }
 static void menu_open(int tab) { (void)tab; menu_opens++; }
 static void menu_key(uint64_t bit) { (void)bit; }
-static uint64_t key_bit(int code) { return code == TEST_PAD_KEY ? DM_BTN_A : 0; }
+static uint64_t key_bit_for(int id, int code) { (void)id; return code == TEST_PAD_KEY ? DM_BTN_A : 0; }
 static int tx_key(AInputEvent *e) { (void)e; return 1; }
 static void tx_changed(void) {}
 void dm_pad_players(uint32_t n) { assert(n & 1); players_mask = n; }

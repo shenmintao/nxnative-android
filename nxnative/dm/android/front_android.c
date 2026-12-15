@@ -11,6 +11,7 @@
 #include "dm_input.h"
 #include "locale_android.h"
 #include "pad_slots.h"
+#include "pad_layout.h"
 #include "overlay_layout.h"
 #include "stick_axis.h"
 #include "pixel_font.h"
@@ -110,7 +111,7 @@ static int g_menu_reveal_ptr = -1;                // pointer id that tapped the 
 #define MENU_FADE_NS    500000000ll
 int dm_menu_btn_available(void) { return atomic_load(&g_menu_btn) != 0; }
 int dm_menu_btn_autohide(void) { return atomic_load(&g_set_menu_autohide); }
-static _Atomic int g_set_labels = -1;   // a controller's face buttons by their label (1) or their position (0); -1: as env.txt says (pad_labels)
+static _Atomic int g_set_labels = -1;   // face buttons mode: -1 unset (env.txt or OV_PAD_AUTO), else OV_PAD_AUTO / OV_PAD_POS / OV_PAD_LABEL (pad_mode)
 // the player's own layout (overlay_layout.h dm_overlay_custom): [0] the saved one (settings.txt ui= rows), [1] the layout editor's while it is open; per layout
 // and control: x + 1, y + 1 in 1/10000 of the window's width and height (0 = the layout's place), the size factor in 1/1000 (0 = 1), 1 when hidden
 #define CUST_K 4
@@ -157,7 +158,8 @@ static void settings_load(void) {
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "stick_zone=%d", &v) == 1) atomic_store(&g_set_zone, v != 0);
         else if (sscanf(line, "display=%d", &v) == 1) atomic_store(&g_set_display, v >= 0 && v < OV_DISPLAY_N ? v : OV_FIT);
-        else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v != 0);
+        else if (!strncmp(line, "labels=auto", 11)) atomic_store(&g_set_labels, OV_PAD_AUTO);
+        else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v ? OV_PAD_LABEL : OV_PAD_POS);
         else if (sscanf(line, "menu_autohide=%d", &v) == 1) atomic_store(&g_set_menu_autohide, v != 0);
         else if (!strncmp(line, "ui=", 3)) {   // ui=<layout>,<control>,<x>,<y>,<size>[,<hidden>]: x, y in 1/10000 of the window (-1 the layout's place), size in 1/1000
             char lay[16], name[32]; int x, y, z, hid = 0, l, i;
@@ -181,7 +183,7 @@ static void settings_save(void) {
             atomic_load(&g_set_fps), atomic_load(&g_set_sr), atomic_load(&g_set_sharp), atomic_load(&g_set_opacity), atomic_load(&g_set_grid), atomic_load(&g_set_zone));
     fprintf(f, "display=%d\n", atomic_load(&g_set_display));
     fps_opt_write(f);
-    if (atomic_load(&g_set_labels) >= 0) fprintf(f, "labels=%d\n", atomic_load(&g_set_labels));   // (only once the player chose: until then env.txt decides)
+    { int lm = atomic_load(&g_set_labels); if (lm == OV_PAD_AUTO) fprintf(f, "labels=auto\n"); else if (lm == OV_PAD_POS || lm == OV_PAD_LABEL) fprintf(f, "labels=%d\n", lm == OV_PAD_LABEL); }   // (only once the player chose: until then env.txt decides)
     fprintf(f, "touch=%d\n", atomic_load(&g_set_touch));
     fprintf(f, "menu_autohide=%d\n", atomic_load(&g_set_menu_autohide));
     for (int l = 0; l < 2; l++) for (int i = 0; i < OV_N; i++) {
@@ -355,9 +357,10 @@ JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalInput(JNIEnv *env,
 static uint64_t g_btn[DM_PLAYERS]; static float g_ax[DM_PLAYERS][8]; static int g_pad_used;   // per player: lx ly rx ry lt rt hatx haty
 static pad_slots g_slots; static int g_pad_merge = -1;
 static struct { int id; char key[64]; } g_dev_key[16]; static int g_ndev_key;   // each controller's descriptor (its name when it has none), from pad_watch
+static struct { int id, label; } g_dev_layout[16]; static int g_ndev_layout;    // each controller's auto-detected face-button layout (pad_layout.h)
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots, the keys and the per-player state: the input thread and pad_watch
 static int jx(JNIEnv *E) { if (!(*E)->ExceptionCheck(E)) return 0; (*E)->ExceptionClear(E); return 1; }
-static JavaVM *g_vm; static jclass g_in_cls; static jmethodID g_in_get, g_in_desc, g_in_name, g_in_src, g_in_virt;   // InputDevice for the input thread (input_thread attaches it)
+static JavaVM *g_vm; static jclass g_in_cls; static jmethodID g_in_get, g_in_desc, g_in_name, g_in_src, g_in_virt, g_in_ven, g_in_prod;   // InputDevice for the input thread (input_thread attaches it)
 static void pad_key_now(int id, char *out, size_t n) {   // input thread: a controller's descriptor (its name when it has none) before pad_watch learns it; "" when unknown
     JNIEnv *E = NULL; out[0] = 0;
     if (!g_vm || !g_in_cls || (*g_vm)->GetEnv(g_vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) return;
@@ -380,24 +383,62 @@ static int pad_dev_kind(int id) {
     (*E)->DeleteLocalRef(E, d);
     return bad ? -2 : !virt && ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK);
 }
-// A physical controller's face buttons by their label (an Xbox controller's A is the game's A) instead of by their position: the game's own prompts name the button
-// (A to confirm, B to go back), which an Xbox controller's labels match and its positions do not. Label or position is a property of the player's controller, not of
-// the game, so it is the pause menu's Face buttons row (settings.txt labels=, kept per device), or until the player chooses there DM_PAD_LABEL=1 in env.txt
-// (DM_PAD_XBOX=1, its first name, still counts). Only a controller is remapped: the on-screen gamepad sends the game's buttons as they are (the Switch layout,
-// with A, B, X and Y on the buttons, as the prompts name them). The row changes it at once: the menu's own A and B follow it
-static int pad_labels(void) {
-    int s = atomic_load(&g_set_labels); if (s >= 0) return s;
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX"); on = e && atoi(e) ? 1 : 0; }
-    return on;
+// input thread: a controller's auto-detected layout before pad_watch learns it (0 = position, 1 = label, -1 = unknown)
+static int pad_layout_now(int id) {
+    JNIEnv *E = NULL;
+    if (id < 0 || !g_vm || !g_in_cls || !g_in_get || (*g_vm)->GetEnv(g_vm, (void **)&E, JNI_VERSION_1_6) != JNI_OK) return -1;
+    jobject d = (*E)->CallStaticObjectMethod(E, g_in_cls, g_in_get, id); if (jx(E) || !d) return -1;
+    jint ven = g_in_ven ? (*E)->CallIntMethod(E, d, g_in_ven) : 0; if (jx(E)) ven = 0;
+    jint prod = g_in_prod ? (*E)->CallIntMethod(E, d, g_in_prod) : 0; if (jx(E)) prod = 0;
+    jstring s = g_in_name ? (*E)->CallObjectMethod(E, d, g_in_name) : NULL;
+    const char *nm = !jx(E) && s ? (*E)->GetStringUTFChars(E, s, NULL) : NULL;
+    int lbl = pad_layout_auto(ven, prod, nm);
+    if (nm) (*E)->ReleaseStringUTFChars(E, s, nm);
+    if (s) (*E)->DeleteLocalRef(E, s);
+    (*E)->DeleteLocalRef(E, d);
+    return lbl;
 }
-static uint64_t key_bit(int32_t k) {   // Nintendo layout by position: the bottom face button is B, the right one A (as the iOS front end maps)
-    if (pad_labels()) switch (k) {   // by label instead: A is A, B is B, X is X, Y is Y (the pause menu and the text entry follow it: A confirms, B erases)
-    case AKEYCODE_BUTTON_A: return DM_BTN_A; case AKEYCODE_BUTTON_B: return DM_BTN_B; case AKEYCODE_BUTTON_X: return DM_BTN_X; case AKEYCODE_BUTTON_Y: return DM_BTN_Y;
-    default: break;
+static void pad_layout_set_locked(int id, int label) {   // caller holds g_slot_mu
+    int i = 0; while (i < g_ndev_layout && g_dev_layout[i].id != id) i++;
+    if (i == 16) { memmove(g_dev_layout, g_dev_layout + 1, 15 * sizeof *g_dev_layout); i = 15; } else if (i == g_ndev_layout) g_ndev_layout++;
+    g_dev_layout[i].id = id; g_dev_layout[i].label = label != 0;
+}
+static void pad_layout_set(int id, int label) { pthread_mutex_lock(&g_slot_mu); pad_layout_set_locked(id, label); pthread_mutex_unlock(&g_slot_mu); }
+static void pad_layout_gone_locked(int id) {   // caller holds g_slot_mu
+    for (int i = 0; i < g_ndev_layout; ) if (g_dev_layout[i].id == id) g_dev_layout[i] = g_dev_layout[--g_ndev_layout]; else i++;
+}
+// A physical controller's face buttons: Auto (default: per controller by vendor/name — Xbox/GameSir by label, Nintendo/PlayStation by position), Position (Nintendo
+// physical positions), or Label (A is A, B is B, X is X, Y is Y). Stored in settings.txt labels= (auto / 0 / 1), or until the player chooses there DM_PAD_LABEL
+// (or legacy DM_PAD_XBOX) in env.txt. Only physical controllers are remapped: the on-screen gamepad always sends the Switch layout. Changes apply immediately.
+static int pad_mode(void) {
+    int s = atomic_load(&g_set_labels); if (s >= 0 && s < OV_PAD_N) return s;
+    const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX");
+    if (!e || !*e || !strcmp(e, "auto")) return OV_PAD_AUTO;
+    return atoi(e) ? OV_PAD_LABEL : OV_PAD_POS;
+}
+int dm_overlay_pad_mode(void) { return pad_mode(); }   // gfx_vk_present.c: Auto, Position or Label (overlay_layout.h OV_PAD_*)
+static int pad_labels_for(int id) {
+    int m = pad_mode();
+    if (m != OV_PAD_AUTO) return m == OV_PAD_LABEL;
+    pthread_mutex_lock(&g_slot_mu);
+    for (int i = 0; i < g_ndev_layout; i++) if (g_dev_layout[i].id == id) { int l = g_dev_layout[i].label; pthread_mutex_unlock(&g_slot_mu); return l; }
+    pthread_mutex_unlock(&g_slot_mu);
+    int l = pad_layout_now(id);
+    if (l >= 0) pad_layout_set(id, l);
+    return l > 0;
+}
+static uint64_t key_bit_for(int id, int32_t k) {   // Nintendo layout by position, or Xbox/Android layout by label (per controller in Auto mode)
+    if (k == AKEYCODE_BUTTON_A || k == AKEYCODE_BUTTON_B || k == AKEYCODE_BUTTON_X || k == AKEYCODE_BUTTON_Y) {
+        if (pad_labels_for(id)) switch (k) {
+        case AKEYCODE_BUTTON_A: return DM_BTN_A; case AKEYCODE_BUTTON_B: return DM_BTN_B; case AKEYCODE_BUTTON_X: return DM_BTN_X; case AKEYCODE_BUTTON_Y: return DM_BTN_Y;
+        default: break;
+        }
+        switch (k) {
+        case AKEYCODE_BUTTON_A: return DM_BTN_B; case AKEYCODE_BUTTON_B: return DM_BTN_A; case AKEYCODE_BUTTON_X: return DM_BTN_Y; case AKEYCODE_BUTTON_Y: return DM_BTN_X;
+        default: break;
+        }
     }
     switch (k) {
-    case AKEYCODE_BUTTON_A: return DM_BTN_B; case AKEYCODE_BUTTON_B: return DM_BTN_A; case AKEYCODE_BUTTON_X: return DM_BTN_Y; case AKEYCODE_BUTTON_Y: return DM_BTN_X;
     case AKEYCODE_BUTTON_L1: return DM_BTN_L; case AKEYCODE_BUTTON_R1: return DM_BTN_R; case AKEYCODE_BUTTON_L2: return DM_BTN_ZL; case AKEYCODE_BUTTON_R2: return DM_BTN_ZR;
     case AKEYCODE_BUTTON_THUMBL: return DM_BTN_LS; case AKEYCODE_BUTTON_THUMBR: return DM_BTN_RS; case AKEYCODE_BUTTON_START: return DM_BTN_PLUS; case AKEYCODE_BUTTON_SELECT: return DM_BTN_MINUS;
     case AKEYCODE_DPAD_UP: return DM_BTN_UP; case AKEYCODE_DPAD_DOWN: return DM_BTN_DOWN; case AKEYCODE_DPAD_LEFT: return DM_BTN_LEFT; case AKEYCODE_DPAD_RIGHT: return DM_BTN_RIGHT;
@@ -465,6 +506,7 @@ static void pad_learn(int id, const char *key) {   // pad_watch: a controller's 
 }
 static void pad_gone(int id) {   // pad_watch: the device went; its player is free, with nothing left pressed, and a controller refused for want of a player may take it
     pthread_mutex_lock(&g_slot_mu);
+    pad_layout_gone_locked(id);
     int p = pad_slot_free(&g_slots, pad_owner(id));
     for (int i = 0; i < g_nnoslot; ) if (g_noslot[i].id == id) g_noslot[i] = g_noslot[--g_nnoslot]; else { if (p >= 0 && g_noslot[i].st == 2) g_noslot[i].st = 1; i++; }
     if (p >= 0) { g_btn[p] = 0; memset(g_ax[p], 0, sizeof g_ax[p]); pad_publish(p); dm_pad_players(pad_slot_mask(&g_slots) | 1); LOG("[input] player %d is free", p + 1); }
@@ -629,7 +671,9 @@ static void *pad_watch(void *a) {
                     if (!known) {
                         jstring s = (*E)->CallObjectMethod(E, d, mName); const char *nm = !jx(E) && s ? (*E)->GetStringUTFChars(E, s, NULL) : NULL;
                         jint ven = (*E)->CallIntMethod(E, d, mVen), prod = (*E)->CallIntMethod(E, d, mProd); jx(E);
-                        LOG("[input] controller attached: %s (device %d, sources 0x%x, %04x:%04x)", nm ? nm : "?", v[i], src, ven, prod);
+                        int lbl = pad_layout_auto(ven, prod, nm);
+                        pad_layout_set(v[i], lbl);
+                        LOG("[input] controller attached: %s (device %d, sources 0x%x, %04x:%04x, layout %s)", nm ? nm : "?", v[i], src, ven, prod, lbl ? "label" : "position");
                         jstring ds = mDesc ? (*E)->CallObjectMethod(E, d, mDesc) : NULL; const char *dk = !jx(E) && ds ? (*E)->GetStringUTFChars(E, ds, NULL) : NULL;
                         pad_learn(v[i], dk && *dk ? dk : nm ? nm : "");
                         if (dk) (*E)->ReleaseStringUTFChars(E, ds, dk);
@@ -723,7 +767,7 @@ int dm_menu_state(void) {
     return atomic_load(&g_set_overlay) | atomic_load(&g_set_rumble) << 1 | (dm_opmode() != 0) << 2 | atomic_load(&g_set_fps) << 3 | (atomic_load(&g_menu_hi) + 1) << 4 |
            (atomic_load(&g_menu_tab) & 1) << 8 | (atomic_load(&g_menu_tab) >> 1 & 1) << 19 | (atomic_load(&g_fps_ver) & 3) << 29 |
            (atomic_load(&g_set_opacity) - OV_OPACITY_MIN) / 5 << 9 | (atomic_load(&g_set_sharp) / 25) << 13 |
-           (atomic_load(&g_sv_st) & 7) << 20 | (atomic_load(&g_sv_n) & 15) << 24 | pad_labels() << 28 | atomic_load(&g_set_sr) << 23;
+           (atomic_load(&g_sv_st) & 7) << 20 | (atomic_load(&g_sv_n) & 15) << 24 | (pad_mode() == OV_PAD_LABEL) << 28 | atomic_load(&g_set_sr) << 23;
 }
 int dm_touch_passthrough(void) { return atomic_load(&g_set_touch) != 0; }   // gfx_vk_present.c: the Touch input row reads it; hle_touch.c takes the docked mapping from DM_TOUCH_DOCKED alone
 int dm_ui_zh(void) {
@@ -768,7 +812,7 @@ static void menu_close(void) {
     hold_sync(); dm_haptics_suspend(4, 0); dm_overlay_redraw();
     LOG("[menu] closed: the game goes on (gamepad %s, opacity %d%%, sticks %s, rumble %s, face buttons by %s, frame rate %s %#x, super resolution %s (%d%% sharp), display %s, %s, %s)", atomic_load(&g_set_overlay) ? "on" : "off", atomic_load(&g_set_opacity),
         atomic_load(&g_set_zone) ? "half screen" : "circle",
-        atomic_load(&g_set_rumble) ? "on" : "off", pad_labels() ? "label" : "position", atomic_load(&g_set_fps) ? "shown" : "hidden", atomic_load(&g_fps_opts), atomic_load(&g_set_sr) ? "on" : "off",
+        atomic_load(&g_set_rumble) ? "on" : "off", (const char *[]){"auto", "position", "label"}[pad_mode() % OV_PAD_N], atomic_load(&g_set_fps) ? "shown" : "hidden", atomic_load(&g_fps_opts), atomic_load(&g_set_sr) ? "on" : "off",
         atomic_load(&g_set_sharp), (const char *[]){"fit", "fill", "stretch"}[atomic_load(&g_set_display) % OV_DISPLAY_N], dm_opmode() ? "docked" : "handheld",
         atomic_load(&g_set_touch) ? "touch passthrough: the game's touch screen" : "touch input: the gamepad");
 }
@@ -783,6 +827,12 @@ static void menu_opacity(int v) {   // the slider: a new value is drawn at once 
 static void menu_display(int v) {   // Display: the next present places the picture so (it is drawn again at once, under the menu)
     v = v < 0 ? 0 : v >= OV_DISPLAY_N ? OV_DISPLAY_N - 1 : v;
     if (atomic_exchange(&g_set_display, v) != v) { atomic_fetch_add(&g_fps_ver, 1); settings_save(); dm_haptics_android_tap(); dm_overlay_redraw(); }   // (the change count draws the panel again)
+}
+static void menu_pad(int v) {   // Face buttons: Auto, Position or Label (takes effect at once, including for the menu's own A and B)
+    v = v < 0 ? 0 : v >= OV_PAD_N ? OV_PAD_N - 1 : v;
+    int prev = pad_mode();
+    atomic_store(&g_set_labels, v);
+    if (prev != v) { atomic_fetch_add(&g_fps_ver, 1); settings_save(); dm_haptics_android_tap(); dm_overlay_redraw(); }
 }
 static void menu_tab(int t) { t = (t % OVM_TABS + OVM_TABS) % OVM_TABS; if (atomic_exchange(&g_menu_tab, t) != t) { atomic_store(&g_menu_scroll, 0); dm_haptics_android_tap(); } dm_overlay_redraw(); }
 static void ed_open(void); static void sp_open(void); static void save_export(void);
@@ -805,7 +855,7 @@ static void menu_do(int item) {
     else if (item == OVM_SR) { atomic_store(&g_set_sr, !atomic_load(&g_set_sr)); settings_save(); }   // the next present draws the frame again through it
     else if (item == OVM_SHARP) return;   // (the slider is dragged, or stepped with left and right, as the opacity's)
     else if (item == OVM_MODE) { dm_set_opmode(dm_opmode() ? 0 : 1); settings_save(); }   // the game takes it when it goes on
-    else if (item == OVM_PAD) { atomic_store(&g_set_labels, !pad_labels()); settings_save(); }   // at once (pad_labels)
+    else if (item == OVM_PAD) { menu_pad((pad_mode() + 1) % OV_PAD_N); return; }   // a press steps Auto, Position, Label and round
     else if (item == OVM_DISPLAY) { menu_display((atomic_load(&g_set_display) + 1) % OV_DISPLAY_N); return; }   // a press steps Fit, Fill, Stretch and round
     else if (item == OVM_ZONE) { atomic_store(&g_set_zone, !atomic_load(&g_set_zone)); atomic_fetch_add(&g_fps_ver, 1); settings_save(); }   // (no bit of dm_menu_state is free: the change count draws the panel again)
     else if (item == OVM_TOUCH) { int on = !atomic_load(&g_set_touch);   // Touch input and Gamepad are the two input modes: one on turns the other off (dm_overlay_visible 3 hides the gamepad)
@@ -875,6 +925,7 @@ static void menu_key(uint64_t bit) {   // a controller key pressed while the men
     } else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_OPACITY) { menu_opacity(atomic_load(&g_set_opacity) + (bit == DM_BTN_LEFT ? -5 : 5)); settings_save(); }
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_SHARP) { menu_sharp(atomic_load(&g_set_sharp) + (bit == DM_BTN_LEFT ? -25 : 25)); settings_save(); }
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_DISPLAY) menu_display(atomic_load(&g_set_display) + (bit == DM_BTN_LEFT ? -1 : 1));
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_PAD) menu_pad(pad_mode() + (bit == DM_BTN_LEFT ? -1 : 1));
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_TAB) menu_tab(tab + (bit == DM_BTN_LEFT ? -1 : 1));
     else if (bit == DM_BTN_L || bit == DM_BTN_ZL || bit == DM_BTN_R || bit == DM_BTN_ZR) {
         menu_tab(tab + (bit == DM_BTN_L || bit == DM_BTN_ZL ? -1 : 1));
@@ -1159,7 +1210,7 @@ static void tx_finish(int ok) {
 static int tx_key(AInputEvent *e) {   // every key goes to the entry while it is open
     int32_t k = AKeyEvent_getKeyCode(e);
     if (AKeyEvent_getAction(e) != AKEY_EVENT_ACTION_DOWN) return 1;
-    uint64_t bit = key_bit(k);
+    uint64_t bit = key_bit_for(AInputEvent_getDeviceId(e), k);
     if (k == AKEYCODE_ENTER || k == AKEYCODE_NUMPAD_ENTER || bit == DM_BTN_PLUS) { tx_finish(1); return 1; }
     if (k == AKEYCODE_BACK || k == AKEYCODE_ESCAPE || bit == DM_BTN_MINUS) { tx_finish(0); return 1; }
     if (bit == DM_BTN_A) { int s; pthread_mutex_lock(&g_tx_mu); s = g_tx.sel; pthread_mutex_unlock(&g_tx_mu); tx_press(s); return 1; }
@@ -1358,14 +1409,14 @@ static int handle_event(AInputEvent *e) {
             if (down && AKeyEvent_getRepeatCount(e) == 0) { if (atomic_load(&g_menu)) menu_close(); else menu_open(k == AKEYCODE_BACK ? -1 : 0); }
             return 1;
         }
-        uint64_t bit = key_bit(k);
+        int id = AInputEvent_getDeviceId(e);
+        uint64_t bit = key_bit_for(id, k);
         if (!bit) {   // the rest: the system's. A controller's key nothing maps is logged once, so a new controller's menu key can be found
             static uint8_t seen[64];
             if ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD && down && k >= 0 && k < 512 && !(seen[k >> 3] >> (k & 7) & 1)) {
-                seen[k >> 3] |= (uint8_t)(1 << (k & 7)); LOG("[input] controller key %d (device %d): not mapped", k, AInputEvent_getDeviceId(e)); }
+                seen[k >> 3] |= (uint8_t)(1 << (k & 7)); LOG("[input] controller key %d (device %d): not mapped", k, id); }
             return 0;
         }
-        int id = AInputEvent_getDeviceId(e);
         pthread_mutex_lock(&g_slot_mu); int p = pad_player(id, src, down); pthread_mutex_unlock(&g_slot_mu);   // (a release takes no player either)
         if (down) pad_mark_used(id, p);   // a release after a touch must not hide the controls again
         if (atomic_load(&g_menu)) { if (down && AKeyEvent_getRepeatCount(e) == 0) menu_key(bit); return 1; }
@@ -1568,6 +1619,8 @@ static void *input_thread(void *a) {
             g_in_name = (*E)->GetMethodID(E, c, "getName", "()Ljava/lang/String;"); jx(E);
             g_in_src = (*E)->GetMethodID(E, c, "getSources", "()I"); jx(E);   // pad_dev_kind: without these the event's source decides
             g_in_virt = (*E)->GetMethodID(E, c, "isVirtual", "()Z"); jx(E);
+            g_in_ven = (*E)->GetMethodID(E, c, "getVendorId", "()I"); jx(E);
+            g_in_prod = (*E)->GetMethodID(E, c, "getProductId", "()I"); jx(E);
             if (g_in_get && g_in_name) g_in_cls = (*E)->NewGlobalRef(E, c);
             (*E)->DeleteLocalRef(E, c);
         }
