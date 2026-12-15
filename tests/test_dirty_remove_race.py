@@ -155,9 +155,11 @@ class DirtyRemoveRace(unittest.TestCase):
 
     def test_negative_control_previous_protect(self):
         source = DIRTY.read_text(encoding='utf-8')
-        start = source.index('static void protect_locked(const void *addr, size_t len);')
-        end = source.index('static void protect_locked(const void *addr, size_t len) {')
-        unlocked = source[:start] + 'static void protect_locked(const void *addr, size_t len);\nvoid nvn_dirty_protect(const void *addr, size_t len) { if (len) protect_locked(addr, len); }\n' + source[end:]
+        start = source.index('void nvn_dirty_protect(const void *addr, size_t len) {')
+        end = source.index('uint64_t nvn_dirty_now(void)', start)
+        body = source[start:end].replace('pthread_mutex_lock(&g_slot_mu);', '').replace('pthread_mutex_unlock(&g_slot_mu);', '')
+        self.assertNotEqual(body, source[start:end])
+        unlocked = source[:start] + body + source[end:]
         code, output = build_and_run(self.cc, unlocked)
         self.assertIsNotNone(code, output)
         self.assertNotEqual(code, 0, 'the race was not reproduced without the lock: ' + output)

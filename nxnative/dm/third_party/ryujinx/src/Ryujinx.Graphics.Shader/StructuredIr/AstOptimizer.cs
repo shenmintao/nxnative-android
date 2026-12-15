@@ -24,7 +24,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     {
                         bool isWorthPropagating = Reads(propVar) == 1 || IsWorthPropagating(assignment.Source);
 
-                        if (propVar.Defs.Count == 1 && isWorthPropagating && CanPropagateExpression(assignment.Source))
+                        // nxnative: a call's arguments stay the locals StructuredProgram copied them to (SPIR-V passes them by pointer).
+                        // CanPropagateExpression restricts propagation to pure value-only trees (excluding atomics, calls, writable memory loads, and warp ops).
+                        if (propVar.Defs.Count == 1 && isWorthPropagating && !UsedByCall(propVar) && CanPropagateExpression(assignment.Source))
                         {
                             PropagateExpression(propVar, assignment.Source);
                         }
@@ -149,6 +151,19 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
 
             return true;
+        }
+
+        private static bool UsedByCall(AstOperand propVar)
+        {
+            foreach (IAstNode use in propVar.Uses)
+            {
+                if (use is AstOperation operation && operation.Inst == Instruction.Call)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool HasSideEffects(IAstNode source)

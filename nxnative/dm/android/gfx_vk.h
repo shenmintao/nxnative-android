@@ -120,6 +120,7 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 // ---- formats and textures (gfx_vk_tex.c) ----
 // dec: a BC format the device lacks, decoded on the CPU (gfx_vk_tex.c bc_decode) into vk, dbpp bytes a texel; bw, bh and bpb stay the guest's blocks
 typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp; } vkfmt_t;
+static inline int vk_bc_gpu_decodes(const vkfmt_t *f) { return f->dec >= 1 && f->dec <= 8; }   // BC1-BC5: blocks a pass drew decode on the GPU (gfx_vk_exec_passes.inc bc_decode_back)
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
 typedef struct vkimg vkimg_t;
@@ -134,6 +135,7 @@ struct vkimg {
     uint64_t pkg_stamp; const void *pkg_span; uint64_t pkg_seen;
     uint64_t pkg_hash;              // hash of the guest bytes it was last uploaded from: pages written around it with its own bytes unchanged keep what the GPU wrote (gfx_vk_tex.c vk_tex)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep)
+    int pkg_nohash;                 // pkg_hash is not the storage's last upload: only some levels and layers were uploaded since (pkg_upload_)
     uint64_t pkg_vgen; int pkg_sparse;   // a texture of a sparse virtual pool (read through its page table, nvn_sparse_copy): the mapping generation at its upload
     uint64_t used;                  // the present it was last looked up at (vk_tex: evict_overlaps)
     int looked;                     // looked up inside a submission once (vk_tex: its first use, when its content is decided; a lookup outside one records nothing)
@@ -155,6 +157,7 @@ struct vkimg {
                                     // draw into in its place (gfx_vk_tex.c vk_tex_view_as), copied into it at each pass's end (gfx_vk_exec.c bc_draw_back)
     vkimg_t *bc_of;                 // such a stand-in: the block-compressed image it is drawn for
     uint32_t bc_lv, bc_ly, bc_nly;  // and the level and the layers (depth slices) of its last attachment view
+    tex_t *bc_tex; int bc_seeded;   // and, for an image of a BC format the device lacks, its texture until vk_bc_seed reads the blocks from guest memory, and whether it ran
     int bc_tried;                   // a block-compressed image: a stand-in was tried for it (one attempt: one log line, no image made at every pass)
     uint64_t pool; int64_t off, size; int flags;   // its storage (pool, offset, layout size) and NVN texture flags: images over the same memory find each other
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
@@ -194,6 +197,7 @@ extern uint64_t g_bar_epoch;       // full barriers recorded so far (images draw
 extern uint64_t g_bar_vs_hazard;   // vertex-stage samples of an image drawn since the last full barrier
 void vk_barrier_report(void);      // per present over the last 600 (debug builds; gfx_vk_present.c)
 void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im);   // first use: transition from UNDEFINED to GENERAL (and upload a packaged texture)
+int vk_bc_seed(VkCommandBuffer cb, vkimg_t *d);   // a stand-in of a BC image the device lacks: every level and layer from guest memory; 0 when not recorded, -1 when scratch memory ran out
 
 // ---- shaders (gfx_vk_shader.c) ----
 enum { RK_SUPPORT, RK_CBUF, RK_C1, RK_DRV, RK_SBUF, RK_UBO_PTR, RK_SBUF_UBO, RK_TEX, RK_TBUF, RK_IMG, RK_IMG_TBUF, RK_TEX_C2A, RK_TEX_UBO, RK_TBUF_UBO, RK_IMG_UBO, RK_TEXD, RK_SAMPD, RK_SBUF_PUSH, RK_UNKNOWN = 255 };

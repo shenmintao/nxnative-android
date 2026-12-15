@@ -9,6 +9,7 @@
 #include "nvn_hmap.h"
 #include "game_profile.h"
 #include "vk_depth_variant.h"
+#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

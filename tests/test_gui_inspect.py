@@ -26,7 +26,7 @@ class InspectionProcesses(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory(prefix='nx2a_gui_test_')
         self.addCleanup(self.folder.cleanup)
         # Construction normally refreshes adb devices; inspection needs none.
-        with patch.object(PortTab, 'refresh_devices'):
+        with patch.object(PortTab, 'refresh_devices', lambda self: None):
             self.tab = PortTab(None)
         self.addCleanup(self.tab.deleteLater)
         self.tab.folder.setText(self.folder.name)
@@ -151,7 +151,7 @@ class SdCardWarning(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_shown_only_while_the_sd_box_is_on(self):
-        with patch.object(PortTab, 'refresh_devices'):
+        with patch.object(PortTab, 'refresh_devices', lambda self: None):
             tab = PortTab(None)
         self.addCleanup(tab.deleteLater)
         self.assertTrue(tab.romfs_sd_warn.isHidden())
@@ -169,7 +169,7 @@ class ModsAndAspect(unittest.TestCase):   # the Mods field (porter port --mod, o
         cls.app = QApplication.instance() or QApplication([])
 
     def args(self, mods, aspect=None, typed=None):
-        with patch.object(PortTab, 'refresh_devices'):
+        with patch.object(PortTab, 'refresh_devices', lambda self: None):
             tab = PortTab(None)
         self.addCleanup(tab.deleteLater)
         tab.folder.setText('/games/x'); tab.mods.setText(mods)

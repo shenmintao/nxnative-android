@@ -189,7 +189,7 @@ class AndroidAstcBank(unittest.TestCase):
         source = (a / 'gfx_vk_tex.c').read_text(encoding='utf-8')
         self.assertIn('V.has_bc || !V.has_astc_decode', source)
         self.assertIn('im = img_new(t, e ? &a : kf)', source)
-        self.assertIn('if (im->astc) { astc_upload(im); free(copy); return; }', source)
+        self.assertIn('if (im->astc) { size_t n = im->astc->source_bytes; astc_upload(im); free(copy); return n; }', source)
         self.assertIn('VK_FORMAT_R8G8B8A8_UNORM', source[source.index('VkImageViewASTCDecodeModeEXT decode'):])
         replay = (a / 'gfx_vk_exec_copies.inc').read_text(encoding='utf-8')
         self.assertIn('vk_tex_lossless(c->tex)', replay)

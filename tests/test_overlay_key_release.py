@@ -57,7 +57,7 @@ static int tx_key(AInputEvent *e) { (void)e; return 1; }
 static void menu_open(int tab) { (void)tab; }
 static void menu_close(void) {}
 static void menu_key(uint64_t bit) { (void)bit; }
-static uint64_t key_bit(int k) { return k == TEST_A ? 1 : 0; }
+static uint64_t key_bit_for(int id, int k) { (void)id; return k == TEST_A ? 1 : 0; }
 static void dm_pad_players(int n) { assert(n == 1); }
 static void pad_publish(int p) { assert(p == 0); publications++; }
 ''' + visible + mark + keys + r'''
