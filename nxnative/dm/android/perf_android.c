@@ -284,6 +284,7 @@ static int64_t g_work_start;
 // (60 → 40 → 30 fps; 40 asks the display for 120 Hz), and back when they fit the shorter one with room; a steady rate instead of alternating
 // one-vsync and two-vsync frames. DM_ADAPTIVE_FPS=0 keeps the game's own period.
 static const int64_t STEPS[] = {16666667, 25000000, 33333333};   // 60, 40, 30 fps
+static int fps_cap_step(void);
 static int g_step = 0; static _Atomic int g_adapt = 1; static int64_t g_work_hist[64]; static int g_nwork;
 static int64_t g_last_change, g_last_up, g_up_hold = 2000000000; static int g_ok_frames; static uint64_t g_game_period;   // the period the game asks for, before the adaptive step
 static int g_nshown;
@@ -292,19 +293,27 @@ static _Atomic int g_game_paces;   // the game runs its own 60/30 controller: th
 static _Atomic int g_fps_pin = -1;
 void dm_perf_game_mode(int mode) { atomic_store(&g_android_game_mode, mode); }   // main-thread onResume; policy changes stay on the presenting thread
 static int adaptive_enabled(void) {
-    return atomic_load(&g_adapt) && !atomic_load(&g_game_mode_performance);
+    return !dm_pacing_override() && atomic_load(&g_adapt) && !atomic_load(&g_game_mode_performance);
 }
 static void game_mode_sync(void) {   // presenting thread only: publish cached policy to guest acquire without environment reads there
-    static unsigned frames; static int explicit_override;
-    if (frames++ % 30 == 0) {
+    static unsigned frames; static int explicit_override, last_ov = -1;
+    int ov = dm_pacing_override();
+    if (frames++ % 30 == 0 || ov != last_ov) {
         atomic_store(&g_adapt, dm_pacing_adaptive(&explicit_override));   // dm_pacing.c
         int v = dm_pacing_pin();
         int pin = v == 60 ? 0 : v == 40 ? 1 : v == 30 ? 2 : -1;
         if (pin != g_fps_pin) { g_fps_pin = pin; LOG("[perf] adaptive frame rate %s", pin < 0 ? "free again" : "pinned"); }
+        if (ov != last_ov && last_ov >= 0) {
+            g_step = fps_cap_step(); g_nwork = g_nshown = g_ok_frames = 0;
+            g_last_change = g_last_up = 0; g_up_hold = 2000000000;
+            atomic_store(&g_game_paces, 0);
+            LOG("[perf] pause menu frame rate: %s", ov == 30 ? "30 fps" : ov == 60 ? "60 fps" : "auto");
+        }
+        last_ov = ov;
     }
     int want = atomic_load(&g_android_game_mode) == 2 && !explicit_override && g_fps_pin < 0;
     if (want != atomic_load(&g_game_mode_performance)) {
-        g_step = 0; g_nwork = g_nshown = g_ok_frames = 0;
+        g_step = fps_cap_step(); g_nwork = g_nshown = g_ok_frames = 0;
         g_last_change = g_last_up = 0; g_up_hold = 2000000000;
         atomic_store(&g_game_mode_performance, want);
         LOG("[perf] Android Game Mode: %s", want ? "performance (game's own period)" : "default pacing policy");
@@ -325,8 +334,13 @@ __attribute__((weak)) uint64_t dm_nvn_interval_changes(void) { return 0; }   // 
 __attribute__((weak)) int dm_opmode(void) { return 0; }   // hle_oe.c: 0 handheld, 1 docked (DM_ADAPT_OPMODE_RESET)
 static int fps_pin(void);
 static int fps_cap_step(void) {
-    static int s = -1;
-    if (s < 0) { s = dm_fps_ceiling() == 30 ? 2 : 0; if (s) LOG("[perf] frame rate capped at 30 fps (the profile's fps_ceiling; porter's --fps60 lifts it)"); }
+    static int last = -1;
+    int s = dm_fps_ceiling() == 30 ? 2 : 0;
+    if (s != last) {
+        if (s) LOG("[perf] frame rate capped at 30 fps (%s)", dm_pacing_override() == 30 ? "pause menu" : "the profile's fps_ceiling; porter's --fps60 lifts it");
+        else if (last > 0) LOG("[perf] 30 fps cap lifted");
+        last = s;
+    }
     return s;
 }
 static int64_t g_period_now;   // the period dm_present_period_adapt last returned (the game's, or the adaptive step's when longer), ns

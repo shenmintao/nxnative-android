@@ -9,6 +9,7 @@
 #include "dm.h"
 #include "front.h"
 #include "dm_input.h"
+#include "dm_pacing.h"
 #include "locale_android.h"
 #include "pad_slots.h"
 #include "pad_layout.h"
@@ -100,6 +101,10 @@ static _Atomic int g_set_sharp;   // its Sharpness, percent by 25 (the menu's sl
 static _Atomic int g_set_grid;   // the layout editor's Snap to grid
 static _Atomic int g_set_zone;   // the sticks' touch area: 0 their circles, 1 half the screen each (overlay_layout.h dm_overlay_stick_zone)
 static _Atomic int g_set_display;   // Display: how the picture takes the window, OV_FIT (the default), OV_FILL or OV_STRETCH (overlay_layout.h ov_fit, gfx_vk_present.c)
+static _Atomic int g_set_fps_cap = OV_FPS_AUTO;   // Frame rate: OV_FPS_AUTO (profile + env), OV_FPS_30 (30 FPS cap), OV_FPS_60 (60 FPS no-hold / no adaptive step-down)
+static int fps_cap_mode(void) { int m = atomic_load(&g_set_fps_cap); return m >= 0 && m < OV_FPS_N ? m : OV_FPS_AUTO; }
+int dm_overlay_fps_mode(void) { return fps_cap_mode(); }   // gfx_vk_present.c: Auto, 30 FPS or 60 FPS (overlay_layout.h OV_FPS_*)
+static void fps_cap_apply(int m) { dm_pacing_set_override(m == OV_FPS_30 ? 30 : m == OV_FPS_60 ? 60 : 0); }
 // the menu button in play (issue #397): env.txt's DM_MENU_BUTTON=0 (porter port --no-menu-button) leaves it out, as a control the player hid (dm_overlay_hidden):
 // not drawn and not touchable, on the gamepad and over the pause menu, so its corner of the screen is the game's. Back (the system's back gesture or key) and a
 // controller's Home/Menu key open the menu (handle_event); the layout editor shows it darkened. The external screen's gamepad keeps it (externalOverlay)
@@ -158,6 +163,8 @@ static void settings_load(void) {
         else if (sscanf(line, "grid=%d", &v) == 1) atomic_store(&g_set_grid, v != 0);
         else if (sscanf(line, "stick_zone=%d", &v) == 1) atomic_store(&g_set_zone, v != 0);
         else if (sscanf(line, "display=%d", &v) == 1) atomic_store(&g_set_display, v >= 0 && v < OV_DISPLAY_N ? v : OV_FIT);
+        else if (!strncmp(line, "fps_cap=auto", 12)) atomic_store(&g_set_fps_cap, OV_FPS_AUTO);
+        else if (sscanf(line, "fps_cap=%d", &v) == 1) atomic_store(&g_set_fps_cap, v == 30 ? OV_FPS_30 : v == 60 ? OV_FPS_60 : OV_FPS_AUTO);
         else if (!strncmp(line, "labels=auto", 11)) atomic_store(&g_set_labels, OV_PAD_AUTO);
         else if (sscanf(line, "labels=%d", &v) == 1) atomic_store(&g_set_labels, v ? OV_PAD_LABEL : OV_PAD_POS);
         else if (sscanf(line, "menu_autohide=%d", &v) == 1) atomic_store(&g_set_menu_autohide, v != 0);
@@ -175,6 +182,7 @@ static void settings_load(void) {
     if (f) fclose(f);
     // A profile DM_TOUCH turns Touch input on at start, but only when the player has no saved choice: a settings.txt with either key wins.
     if (!seen_touch && !seen_overlay) { const char *e = getenv("DM_TOUCH"); if (e && !strcmp(e, "1")) { atomic_store(&g_set_touch, 1); atomic_store(&g_set_overlay, 0); } }
+    fps_cap_apply(fps_cap_mode());
 }
 static void settings_save(void) {
     char p[600], tmp[610]; snprintf(p, sizeof p, "%s/settings.txt", g_root); snprintf(tmp, sizeof tmp, "%s.new", p);
@@ -182,6 +190,7 @@ static void settings_save(void) {
     fprintf(f, "overlay=%d\nrumble=%d\ndocked=%d\nfps=%d\nsr=%d\nsharpness=%d\nopacity=%d\ngrid=%d\nstick_zone=%d\n", atomic_load(&g_set_overlay), atomic_load(&g_set_rumble), dm_opmode() != 0,
             atomic_load(&g_set_fps), atomic_load(&g_set_sr), atomic_load(&g_set_sharp), atomic_load(&g_set_opacity), atomic_load(&g_set_grid), atomic_load(&g_set_zone));
     fprintf(f, "display=%d\n", atomic_load(&g_set_display));
+    { int fm = fps_cap_mode(); fprintf(f, "fps_cap=%s\n", fm == OV_FPS_30 ? "30" : fm == OV_FPS_60 ? "60" : "auto"); }
     fps_opt_write(f);
     { int lm = atomic_load(&g_set_labels); if (lm == OV_PAD_AUTO) fprintf(f, "labels=auto\n"); else if (lm == OV_PAD_POS || lm == OV_PAD_LABEL) fprintf(f, "labels=%d\n", lm == OV_PAD_LABEL); }   // (only once the player chose: until then env.txt decides)
     fprintf(f, "touch=%d\n", atomic_load(&g_set_touch));
@@ -810,9 +819,10 @@ static void menu_close(void) {
     if (!atomic_exchange(&g_menu, 0)) return;
     g_menu_ptr = -1; atomic_store(&g_menu_t, 0); atomic_store(&g_menu_reveal_until, 0);
     hold_sync(); dm_haptics_suspend(4, 0); dm_overlay_redraw();
-    LOG("[menu] closed: the game goes on (gamepad %s, opacity %d%%, sticks %s, rumble %s, face buttons by %s, frame rate %s %#x, super resolution %s (%d%% sharp), display %s, %s, %s)", atomic_load(&g_set_overlay) ? "on" : "off", atomic_load(&g_set_opacity),
+    LOG("[menu] closed: the game goes on (gamepad %s, opacity %d%%, sticks %s, rumble %s, face buttons by %s, frame rate %s %#x, fps cap %s, super resolution %s (%d%% sharp), display %s, %s, %s)", atomic_load(&g_set_overlay) ? "on" : "off", atomic_load(&g_set_opacity),
         atomic_load(&g_set_zone) ? "half screen" : "circle",
-        atomic_load(&g_set_rumble) ? "on" : "off", (const char *[]){"auto", "position", "label"}[pad_mode() % OV_PAD_N], atomic_load(&g_set_fps) ? "shown" : "hidden", atomic_load(&g_fps_opts), atomic_load(&g_set_sr) ? "on" : "off",
+        atomic_load(&g_set_rumble) ? "on" : "off", (const char *[]){"auto", "position", "label"}[pad_mode() % OV_PAD_N], atomic_load(&g_set_fps) ? "shown" : "hidden", atomic_load(&g_fps_opts),
+        (const char *[]){"auto", "30", "60"}[fps_cap_mode() % OV_FPS_N], atomic_load(&g_set_sr) ? "on" : "off",
         atomic_load(&g_set_sharp), (const char *[]){"fit", "fill", "stretch"}[atomic_load(&g_set_display) % OV_DISPLAY_N], dm_opmode() ? "docked" : "handheld",
         atomic_load(&g_set_touch) ? "touch passthrough: the game's touch screen" : "touch input: the gamepad");
 }
@@ -833,6 +843,10 @@ static void menu_pad(int v) {   // Face buttons: Auto, Position or Label (takes 
     int prev = pad_mode();
     atomic_store(&g_set_labels, v);
     if (prev != v) { atomic_fetch_add(&g_fps_ver, 1); settings_save(); dm_haptics_android_tap(); dm_overlay_redraw(); }
+}
+static void menu_fps_cap(int v) {   // Frame rate: Auto, 30 FPS or 60 FPS (takes effect on the next frame, no restart)
+    v = v < 0 ? 0 : v >= OV_FPS_N ? OV_FPS_N - 1 : v;
+    if (atomic_exchange(&g_set_fps_cap, v) != v) { fps_cap_apply(v); atomic_fetch_add(&g_fps_ver, 1); settings_save(); dm_haptics_android_tap(); dm_overlay_redraw(); }
 }
 static void menu_tab(int t) { t = (t % OVM_TABS + OVM_TABS) % OVM_TABS; if (atomic_exchange(&g_menu_tab, t) != t) { atomic_store(&g_menu_scroll, 0); dm_haptics_android_tap(); } dm_overlay_redraw(); }
 static void ed_open(void); static void sp_open(void); static void save_export(void);
@@ -857,6 +871,7 @@ static void menu_do(int item) {
     else if (item == OVM_MODE) { dm_set_opmode(dm_opmode() ? 0 : 1); settings_save(); }   // the game takes it when it goes on
     else if (item == OVM_PAD) { menu_pad((pad_mode() + 1) % OV_PAD_N); return; }   // a press steps Auto, Position, Label and round
     else if (item == OVM_DISPLAY) { menu_display((atomic_load(&g_set_display) + 1) % OV_DISPLAY_N); return; }   // a press steps Fit, Fill, Stretch and round
+    else if (item == OVM_FPS_CAP) { menu_fps_cap((fps_cap_mode() + 1) % OV_FPS_N); return; }   // a press steps Auto, 30 FPS, 60 FPS and round
     else if (item == OVM_ZONE) { atomic_store(&g_set_zone, !atomic_load(&g_set_zone)); atomic_fetch_add(&g_fps_ver, 1); settings_save(); }   // (no bit of dm_menu_state is free: the change count draws the panel again)
     else if (item == OVM_TOUCH) { int on = !atomic_load(&g_set_touch);   // Touch input and Gamepad are the two input modes: one on turns the other off (dm_overlay_visible 3 hides the gamepad)
         atomic_store(&g_set_touch, on); atomic_store(&g_set_overlay, !on); atomic_store(&g_overlay, 1); atomic_fetch_add(&g_fps_ver, 1); settings_save(); }
@@ -926,6 +941,7 @@ static void menu_key(uint64_t bit) {   // a controller key pressed while the men
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_SHARP) { menu_sharp(atomic_load(&g_set_sharp) + (bit == DM_BTN_LEFT ? -25 : 25)); settings_save(); }
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_DISPLAY) menu_display(atomic_load(&g_set_display) + (bit == DM_BTN_LEFT ? -1 : 1));
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_PAD) menu_pad(pad_mode() + (bit == DM_BTN_LEFT ? -1 : 1));
+    else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_FPS_CAP) menu_fps_cap(fps_cap_mode() + (bit == DM_BTN_LEFT ? -1 : 1));
     else if ((bit == DM_BTN_LEFT || bit == DM_BTN_RIGHT) && item == OVM_TAB) menu_tab(tab + (bit == DM_BTN_LEFT ? -1 : 1));
     else if (bit == DM_BTN_L || bit == DM_BTN_ZL || bit == DM_BTN_R || bit == DM_BTN_ZR) {
         menu_tab(tab + (bit == DM_BTN_L || bit == DM_BTN_ZL ? -1 : 1));

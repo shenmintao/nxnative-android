@@ -42,6 +42,27 @@ int main(void) {
     assert(!dm_pacing_window_game_rate()); setenv("DM_VK_WINDOW_GAME_RATE", "1", 1); assert(dm_pacing_window_game_rate()); unsetenv("DM_VK_WINDOW_GAME_RATE");
     assert(dm_pacing_turbo() == 0); setenv("DM_GPU_TURBO", "auto", 1); assert(dm_pacing_turbo() == 2);
     setenv("DM_GPU_TURBO", "1", 1); assert(dm_pacing_turbo() == 1); setenv("DM_GPU_TURBO", "need", 1); assert(dm_pacing_turbo() == 3); unsetenv("DM_GPU_TURBO");
+    /* pause-menu live override: 30 and 60 take precedence over env/profile; 0 or invalid returns to Auto */
+    assert(dm_pacing_override() == 0);
+    setenv("DM_FPS_CEILING", "30", 1); setenv("DM_FPS_HOLD", "on", 1); setenv("DM_ADAPTIVE_FPS", "1", 1); setenv("DM_FPS_PIN", "40", 1);
+    dm_pacing_set_override(60);
+    assert(dm_pacing_override() == 60);
+    assert(dm_pacing_target(&src) == 60 && !strcmp(src, "pause menu"));
+    assert(dm_pacing_ceiling() == 0);
+    assert(dm_pacing_hold(&src) == 0 && !strcmp(src, "pause menu"));
+    assert(dm_pacing_adaptive(&ex) == 0 && ex);
+    assert(dm_pacing_pin() == 0);
+    dm_pacing_set_override(30);
+    assert(dm_pacing_override() == 30);
+    assert(dm_pacing_target(&src) == 30 && !strcmp(src, "pause menu"));
+    assert(dm_pacing_ceiling() == 30);
+    assert(dm_pacing_hold(&src) == 1 && !strcmp(src, "pause menu"));
+    assert(dm_pacing_adaptive(&ex) == 0 && ex);
+    assert(dm_pacing_pin() == 0);
+    dm_pacing_set_override(45);   /* invalid -> Auto */
+    assert(dm_pacing_override() == 0);
+    assert(dm_pacing_ceiling() == 30 && dm_pacing_hold(NULL) == 1 && dm_pacing_adaptive(&ex) == 1 && ex && dm_pacing_pin() == 40);
+    unsetenv("DM_FPS_CEILING"); unsetenv("DM_FPS_HOLD"); unsetenv("DM_ADAPTIVE_FPS"); unsetenv("DM_FPS_PIN");
     dm_pacing_log();
     puts("pacing ok"); return 0;
 }

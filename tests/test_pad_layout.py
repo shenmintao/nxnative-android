@@ -224,7 +224,9 @@ int main(void) {
 #include "overlay_layout.h"
 static char g_root[512];
 static _Atomic int g_set_overlay = 1, g_set_rumble = 1, g_set_fps, g_set_touch, g_set_opacity = 60;
-static _Atomic int g_set_sr, g_set_sharp, g_set_grid, g_set_zone, g_set_display, g_set_menu_autohide, g_set_labels = -1;
+static _Atomic int g_set_sr, g_set_sharp, g_set_grid, g_set_zone, g_set_display, g_set_fps_cap, g_set_menu_autohide, g_set_labels = -1;
+static int fps_cap_mode(void) { int m = atomic_load(&g_set_fps_cap); return m >= 0 && m < OV_FPS_N ? m : OV_FPS_AUTO; }
+static void fps_cap_apply(int m) { (void)m; }
 static _Atomic int g_cust[2][2][OV_N][4];
 static const char *const LAYOUT_NAMES[2] = {"tablet", "phone"};
 static int ctl_named(const char *n) { (void)n; return -1; }

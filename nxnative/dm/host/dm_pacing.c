@@ -9,7 +9,17 @@
 
 #define PLOG(...) do { fprintf(stderr, "[dm] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
+static int g_fps_override;   // pause menu live override: 0 Auto, 30, or 60 (accessed atomically)
+
+void dm_pacing_set_override(int fps) {
+    __atomic_store_n(&g_fps_override, fps == 30 || fps == 60 ? fps : 0, __ATOMIC_RELAXED);
+}
+
+int dm_pacing_override(void) { return __atomic_load_n(&g_fps_override, __ATOMIC_RELAXED); }
+
 int dm_pacing_target(const char **src) {
+    int ov = dm_pacing_override();
+    if (ov) { if (src) *src = "pause menu"; return ov; }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     if (src) *src = e ? "DM_FPS_TARGET" : "game profile fps_target";
     if (t != 0 && t != 30 && t != 60) {
@@ -19,9 +29,15 @@ int dm_pacing_target(const char **src) {
     return t;
 }
 
-int dm_pacing_ceiling(void) { const char *e = getenv("DM_FPS_CEILING"); return e ? atoi(e) : DM_GAME_FPS_CEILING; }
+int dm_pacing_ceiling(void) {
+    int ov = dm_pacing_override();
+    if (ov) return ov == 30 ? 30 : 0;
+    const char *e = getenv("DM_FPS_CEILING"); return e ? atoi(e) : DM_GAME_FPS_CEILING;
+}
 
 int dm_pacing_hold(const char **src) {
+    int ov = dm_pacing_override();
+    if (ov) { if (src) *src = "pause menu"; return ov != 60; }
     const char *e = getenv("DM_FPS_HOLD");
     if (src) *src = e ? "DM_FPS_HOLD" : "game profile fps_hold";
     return e ? strcmp(e, "off") != 0 : DM_GAME_FPS_HOLD;
@@ -34,12 +50,16 @@ int dm_pacing_display(const char **src) {
 }
 
 int dm_pacing_adaptive(int *explicit_set) {
+    if (dm_pacing_override()) { if (explicit_set) *explicit_set = 1; return 0; }
     const char *e = getenv("DM_ADAPTIVE_FPS");
     if (explicit_set) *explicit_set = e && *e;
     return !(e && !atoi(e));
 }
 
-int dm_pacing_pin(void) { const char *e = getenv("DM_FPS_PIN"); int v = e ? atoi(e) : 0; return v == 60 || v == 40 || v == 30 ? v : 0; }
+int dm_pacing_pin(void) {
+    if (dm_pacing_override()) return 0;
+    const char *e = getenv("DM_FPS_PIN"); int v = e ? atoi(e) : 0; return v == 60 || v == 40 || v == 30 ? v : 0;
+}
 
 int dm_pacing_up_pct(void) { const char *e = getenv("DM_ADAPT_UP_PCT"); return e && atoi(e) > 0 && atoi(e) < 100 ? atoi(e) : 90; }
 

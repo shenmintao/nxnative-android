@@ -2160,11 +2160,23 @@ static int fstep_cpu_slowed(uint64_t presents) {
 // the hold never came back (battle GPU 10 → 41 ms at the same draws, 20 fps at thermal state 0); off, each frame is shown as soon as it is ready
 static int fstep_hold(void) {
     static int h = -1;
-    if (h < 0) {
-        const char *hsrc; h = dm_pacing_hold(&hsrc);   // dm_pacing.c
-        if (!h) LOG("[nvn] frame step: frames are not held longer than the cap's vsyncs (%s)", hsrc);
+    const char *hsrc; int now = dm_pacing_hold(&hsrc);   // dm_pacing.c (live: pause menu may change it)
+    if (now != h) {
+        if (!now) LOG("[nvn] frame step: frames are not held longer than the cap's vsyncs (%s)", hsrc);
+        else if (h == 0) LOG("[nvn] frame step: hold restored (%s)", hsrc);
+        h = now;
     }
     return h;
+}
+static void fstep_sync_target(void) {
+    static int last_ov = -1;
+    int ov = dm_pacing_override();
+    if (last_ov >= 0 && ov != last_ov && dm_fps_state) {
+        const char *src; int t = dm_pacing_target(&src); float f = (float)t; uint32_t b; memcpy(&b, &f, sizeof b);
+        __atomic_store_n((uint32_t *)dm_fps_state, b, __ATOMIC_RELAXED);
+        LOG("[nvn] frame step target → %d fps (%s)", t, src);
+    }
+    last_ov = ov;
 }
 // Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
 // Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs
@@ -2309,8 +2321,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         g_frame++; return;
     }
     dm_fps_lock_tick();
+    if (dm_fps_state) fstep_sync_target();
     if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 4), (uint32_t)dm_movie_playing(), __ATOMIC_RELAXED);   // the frame-step stubs' copy of the decoder state
-    if (dm_fps_state) { static int was; int c = fps_step_cap(); if (c != was) { LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, c == 30 && was == 60 ? " (prerendered movie)" : ""); was = c; } }
+    if (dm_fps_state) { static int was; int c = fps_step_cap(); if (c != was) { LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, c == 30 && was == 60 && dm_movie_playing() ? " (prerendered movie)" : ""); was = c; } }
     if (dm_fps_state) dyn_scale_tick(o->presents);
     else engine_dyn_tick(o->presents);
     if (dm_fps_state && o->presents % 30 == 0 && !dyn_scale_on()) {   // DM_RENDER_SCALE changed while the game runs (a DM_CTL "env" line): the render-scale stubs read the state page every frame

@@ -100,6 +100,7 @@ __attribute__((weak)) float dm_overlay_scale(void) { return 1; }
 __attribute__((weak)) void dm_overlay_knob(int stick, float *dx, float *dy) { (void)stick; *dx = *dy = 0; }
 __attribute__((weak)) int dm_overlay_display(void) { return OV_FIT; }   // front_android.c: the pause menu's Display (settings.txt display=)
 __attribute__((weak)) int dm_overlay_pad_mode(void) { return OV_PAD_AUTO; }   // front_android.c: the pause menu's Face buttons (settings.txt labels=)
+__attribute__((weak)) int dm_overlay_fps_mode(void) { return OV_FPS_AUTO; }   // front_android.c: the pause menu's Frame rate (settings.txt fps_cap=)
 __attribute__((weak)) int dm_overlay_stick_zone(void) { return 0; }   // front_android.c: the pause menu's Stick area (settings.txt stick_zone=)
 __attribute__((weak)) int dm_overlay_stick_at(int stick, float W, float H, float b[4]) { (void)stick; (void)W; (void)H; (void)b; return 0; }
 __attribute__((weak)) int64_t dm_overlay_pressed(int ctl, uint64_t bit) { (void)ctl; (void)bit; return 0; }
@@ -454,6 +455,7 @@ static const char *ovm_label(int it) {
     case OVM_AUDIO: return TR("Audio output", "音频输出");
     case OVM_ZONE: return TR("Stick area", "摇杆区域");
     case OVM_DISPLAY: return TR("Display", "画面");
+    case OVM_FPS_CAP: return TR("Frame rate", "帧率");
     case OVM_TOUCH: return TR("Touch input", "触控输入");
     case OVM_ROW_FPS: return TR("FPS row", "帧率行");
     case OVM_ROW_SOC: return TR("SOC row", "SoC 行");
@@ -480,17 +482,18 @@ static const char *ovm_button(int it) {
 }
 static const char *ovm_mode(int i) { return i ? TR("Docked", "底座") : TR("Handheld", "掌机"); }
 static const char *ovm_pad(int i) { return i == OV_PAD_LABEL ? TR("Label", "标签") : i == OV_PAD_POS ? TR("Position", "位置") : TR("Auto", "自动"); }   // a controller's face buttons (front_android.c pad_mode)
+static const char *ovm_fps_cap(int i) { return i == OV_FPS_30 ? TR("30 FPS", "30 帧") : i == OV_FPS_60 ? TR("60 FPS", "60 帧") : TR("Auto", "自动"); }   // live frame-rate override (front_android.c fps_cap_mode)
 static const char *ovm_zone(int i) { return i ? TR("Half", "半屏") : TR("Circle", "圆圈"); }   // the sticks' touch area (dm_overlay_stick_zone); "Half screen" was the widest row, and the widest row sets every label's size (ov_menu_panel)
 static const char *ovm_display(int i) { return i == OV_STRETCH ? TR("Stretch", "拉伸") : i == OV_FILL ? TR("Fill", "填充") : TR("Fit", "适应"); }   // (overlay_layout.h ov_fit)
 static const char *ovm_menu_btn(int i) { return i ? TR("Auto-hide", "自动隐藏") : TR("Shown", "显示"); }   // the on-screen menu button in play (front_android.c dm_menu_btn_autohide)
 static const char *ovm_seg(int it, int i) { return it == OVM_DISPLAY ? ovm_display(i) : it == OVM_MODE ? ovm_mode(i) : it == OVM_ZONE ? ovm_zone(i) : ovm_menu_btn(i); }   // a segmented row's names
 static int ovm_segs(int it) { return it == OVM_DISPLAY ? OV_DISPLAY_N : it == OVM_MODE || it == OVM_ZONE || it == OVM_MENU_BTN ? 2 : 0; }   // its segments (0: not a segmented row)
 static float ovm_seg_w(int it, int is) { float w = 0; for (int k = 0; k < ovm_segs(it); k++) w = fmaxf(w, cv_text_w(ovm_seg(it, k), is)); return w; }   // the widest one's text
-static int ov_val_n(int it) { return it == OVM_PAD ? OV_PAD_N : it == OVM_POS ? FPSO_POS_N : it == OVM_COLOUR ? FPSO_COLOUR_N : it == OVM_OUTLINE ? FPSO_OUTLINE_N : it == OVM_SIZE ? FPSO_SIZE_N : 0; }   // the choice rows' values
+static int ov_val_n(int it) { return it == OVM_PAD ? OV_PAD_N : it == OVM_FPS_CAP ? OV_FPS_N : it == OVM_POS ? FPSO_POS_N : it == OVM_COLOUR ? FPSO_COLOUR_N : it == OVM_OUTLINE ? FPSO_OUTLINE_N : it == OVM_SIZE ? FPSO_SIZE_N : 0; }   // the choice rows' values
 static const char *ov_val_name(int it, int v) {
-    return it == OVM_PAD ? ovm_pad(v) : it == OVM_POS ? FPSO_POS_NAMES[v] : it == OVM_COLOUR ? FPSO_COLOUR_NAMES[v] : it == OVM_OUTLINE ? FPSO_OUTLINE_NAMES[v] : FPSO_SIZE_NAMES[v];
+    return it == OVM_PAD ? ovm_pad(v) : it == OVM_FPS_CAP ? ovm_fps_cap(v) : it == OVM_POS ? FPSO_POS_NAMES[v] : it == OVM_COLOUR ? FPSO_COLOUR_NAMES[v] : it == OVM_OUTLINE ? FPSO_OUTLINE_NAMES[v] : FPSO_SIZE_NAMES[v];
 }
-static int ov_val_cur(int it, int o) { return it == OVM_PAD ? dm_overlay_pad_mode() % OV_PAD_N : it == OVM_POS ? fpso_pos(o) : it == OVM_COLOUR ? fpso_colour(o) : it == OVM_OUTLINE ? fpso_outline(o) : fpso_size(o); }
+static int ov_val_cur(int it, int o) { return it == OVM_PAD ? dm_overlay_pad_mode() % OV_PAD_N : it == OVM_FPS_CAP ? dm_overlay_fps_mode() % OV_FPS_N : it == OVM_POS ? fpso_pos(o) : it == OVM_COLOUR ? fpso_colour(o) : it == OVM_OUTLINE ? fpso_outline(o) : fpso_size(o); }
 static float ov_val_w(int it, int is) {   // the widest value's width
     float w = 0; for (int v = 0; v < ov_val_n(it); v++) w = fmaxf(w, cv_text_w(ov_val_name(it, v), is)); return w;
 }
@@ -1738,9 +1741,9 @@ int mtl_fps_target(void) { return DM_GAME_FPS_TARGET > 0 ? DM_GAME_FPS_TARGET : 
 // its holds are the frame step's (Breath of the Wild's VFR override fixes its step at one vsync, which a 30 fps ceiling would run at half speed)
 extern uint8_t *dm_fps_state;
 int dm_fps_ceiling(void) {
-    static int c = -1;
-    if (c < 0) { c = dm_pacing_ceiling(); if (c != 30 || dm_fps_state) c = 0; }   // dm_pacing.c
-    return c;
+    if (dm_fps_state) return 0;
+    int c = dm_pacing_ceiling();   // dm_pacing.c (live: pause menu may change it)
+    return c == 30 ? 30 : 0;
 }
 void mtl_xv_window_tex(uint64_t serial) { (void)serial; }
 void mtl_prog_release(prog_t *p) { (void)p; }

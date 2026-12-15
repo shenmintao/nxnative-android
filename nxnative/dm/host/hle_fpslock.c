@@ -130,7 +130,7 @@ static void imp_tick(uint8_t *base, int target) {
 }
 
 void dm_fps_lock_tick(void) {
-    static int state = -2, rows[NLOCKS], nrow, nlog[NLOCKS], target, t_nlog; static uint64_t t_ptr; static uint32_t t_field; static uint8_t *base; static const char *src;
+    static int state = -2, rows[NLOCKS], nrow, nlog[NLOCKS], target = -1, t_nlog; static uint64_t t_ptr; static uint32_t t_field; static uint8_t *base;
     if (state == -1) return;
     if (state == -2) {
         state = -1;
@@ -141,12 +141,16 @@ void dm_fps_lock_tick(void) {
             else if (!nrow && !t_ptr) { imp_load(g_mod[i].build_id); if (g_nimp) base = g_mod[i].base; }
         }
         if (!nrow && !t_ptr && !g_nimp) return;
-        int t = dm_pacing_target(&src);   // dm_pacing.c
+        state = 0;
+    }
+    const char *src; int t = dm_pacing_target(&src);   // dm_pacing.c (live: pause menu may change it)
+    if (t != target) {
+        target = t; memset(nlog, 0, sizeof nlog); t_nlog = 0;
         if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", k_locks[rows[r]].what, src);
                   if (t_ptr) LOG("main: target frame rate left as the game sets it (%s)", src);
-                  if (g_nimp) LOG("main: %d FPSLocker write(s) left out (%s 0)", g_nimp, src); return; }
-        target = t; state = 0;
+                  if (g_nimp) LOG("main: %d FPSLocker write(s) left out (%s 0)", g_nimp, src); }
     }
+    if (!target) return;
     if (g_nimp) { imp_tick(base, target); return; }
     if (t_ptr) {
         uint64_t obj = 0; uint32_t cur = 0, want = (uint32_t)target;

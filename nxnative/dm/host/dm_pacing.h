@@ -23,5 +23,8 @@ int dm_pacing_up_pct(void);
 int dm_pacing_window_game_rate(void);
 // GPU turbo: 0 off, 1 on, 2 auto, 3 when needed (DM_GPU_TURBO=1 / auto / need)
 int dm_pacing_turbo(void);
+// Live runtime frame-rate override (the pause menu's Frame rate row): 0 Auto (profile + switches), 30 (30 fps cap), 60 (60 fps target, hold and adaptive step-down off)
+void dm_pacing_set_override(int fps);
+int dm_pacing_override(void);
 // One log line with the whole policy (at start-up, after the game profile is known)
 void dm_pacing_log(void);

@@ -46,7 +46,7 @@ static int g_menu_reveal_ptr = -1;
 #define MENU_REVEAL_NS 4000000000ll
 #define MENU_FADE_NS    500000000ll
 static _Atomic int g_cust[2][2][OV_N][4];
-static _Atomic int g_set_rumble, g_set_fps, g_set_sr, g_set_labels, g_menu_tab, g_sv_st, g_set_zone, g_set_touch, g_set_display, g_fps_ver, g_stick_at[2][2], g_menu;
+static _Atomic int g_set_rumble, g_set_fps, g_set_sr, g_set_labels, g_set_fps_cap, g_menu_tab, g_sv_st, g_set_zone, g_set_touch, g_set_display, g_fps_ver, g_stick_at[2][2], g_menu;
 static int layout, saves;
 int dm_menu_external_size_available(void) { return 0; }
 int dm_menu_audio_available(void) { return 0; }
@@ -64,6 +64,8 @@ static int dm_opmode(void) { return 0; }
 static void dm_set_opmode(int mode) { (void)mode; }
 static int pad_mode(void) { return atomic_load(&g_set_labels); }
 static void menu_pad(int v) { atomic_store(&g_set_labels, v < 0 ? 0 : v >= OV_PAD_N ? OV_PAD_N - 1 : v); }
+static int fps_cap_mode(void) { return atomic_load(&g_set_fps_cap); }
+static void menu_fps_cap(int v) { atomic_store(&g_set_fps_cap, v < 0 ? 0 : v >= OV_FPS_N ? OV_FPS_N - 1 : v); }
 static void menu_tab(int tab) { (void)tab; }
 static void menu_display(int v) { atomic_store(&g_set_display, v); }
 static int fps_opt_press(int item) { (void)item; return 0; }
@@ -527,6 +529,9 @@ int main(int argc, char **argv) {
             assert(saves == 2 && dm_overlay_visible() == 2); controls(0);
             menu_do(OVM_DISPLAY); assert(atomic_load(&g_set_display) == OV_FILL); menu_do(OVM_DISPLAY); menu_do(OVM_DISPLAY);   // a press steps Fit, Fill, Stretch and round
             assert(atomic_load(&g_set_display) == OV_FIT);
+            menu_do(OVM_FPS_CAP); assert(atomic_load(&g_set_fps_cap) == OV_FPS_30);
+            menu_do(OVM_FPS_CAP); assert(atomic_load(&g_set_fps_cap) == OV_FPS_60);
+            menu_do(OVM_FPS_CAP); assert(atomic_load(&g_set_fps_cap) == OV_FPS_AUTO);
         }
     }
     return 0;
